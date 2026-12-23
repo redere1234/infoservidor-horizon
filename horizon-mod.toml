@@ -1,0 +1,10 @@
+id = "infoservidor"
+name = "Info del Servidor"
+version = "1.6.0"
+description = "Plugin de servidor: scoreboard, Tab, rangos, economía con /tienda y /ah, zonas protegidas configurables (sin daño, sin PvP, sin monstruos) y clanes. Todo se guarda con copias de seguridad. Los jugadores no necesitan instalar nada."
+authors = ["Dinorap4009", "Hark"]
+license = "MIT"
+api = "0.2"
+side = "server"
+capabilities = ["registries"]
+

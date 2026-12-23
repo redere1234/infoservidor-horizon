@@ -1,0 +1,5 @@
+/target/
+/.horizon/
+*.hmod
+/mod.wasm
+/uses.json
