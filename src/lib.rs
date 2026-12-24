@@ -1,4 +1,6 @@
-//! Info del Servidor 1.6.0
+//! Info del Servidor 1.7.0
+//! - 1.7.0: /home, /sethome, /tpa, /tpahere, /back, /spawn (tp.rs) y DTR en las zonas: cada
+//!   muerte de los miembros resta puntos; con 0 la zona queda raideable y se recupera sola.
 //! - 1.6.0: zonas con opciones (sin daño, sin PvP, sin monstruos…), zonas del servidor,
 //!   clanes, guardado seguro (nunca se guarda encima de lo que no se pudo leer, copia .bak,
 //!   respaldos cada 15 min, se guarda al apagar y con cada guardado del mundo) y la subasta
@@ -23,6 +25,7 @@ use mod_api::*;
 
 mod clanes;
 mod economia;
+mod tp;
 mod zonas;
 
 const ID: &str = "infoservidor";
@@ -203,7 +206,7 @@ impl Config {
 }
 
 /// Ticks del servidor desde que cargó el plugin (para la caché de archivos).
-static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Caché de archivos: (tick en que se leyó, texto). Se vuelven a leer cada 5 segundos,
 /// así editar un .txt se nota solo y ningún hook lee el disco cada vez.
 static CACHE: Mutex<BTreeMap<String, (u64, String)>> = Mutex::new(BTreeMap::new());
@@ -290,7 +293,7 @@ pub(crate) fn escribir_archivo(host: &dyn ServerHost, nombre: &str, texto: &str)
 /// 1.6.0: copias de seguridad rotativas: cada 15 minutos (y al apagar) se copian todos los
 /// archivos de datos a respaldos/1..4/ (la última hora). Para recuperar algo, copia el
 /// archivo de ahí a su carpeta con el servidor apagado.
-const DATOS: [&str; 7] = [
+const DATOS: [&str; 9] = [
     "economia/saldos.txt",
     "economia/subasta.txt",
     "economia/buzon.txt",
@@ -298,6 +301,8 @@ const DATOS: [&str; 7] = [
     "zonas/zonas.txt",
     "clanes/clanes.txt",
     "rangos.txt",
+    "tp/homes.txt",
+    "tp/spawn.txt",
 ];
 static RESPALDO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -318,6 +323,7 @@ pub(crate) fn guardar_todo(host: &dyn ServerHost) {
     economia::guardar_todo(host);
     zonas::guardar_si_hace_falta(host);
     clanes::guardar_si_hace_falta(host);
+    tp::guardar_si_hace_falta(host);
 }
 
 fn config(host: &dyn ServerHost) -> Config {
@@ -767,6 +773,7 @@ impl Hooks for InfoServidor {
                 .collect();
             zonas::segundo(host, admins);
             clanes::segundo(&*host);
+            tp::segundo(host);
         }
         // Guarda cada 10 segundos lo que cambió (y reintenta lo que no se pudo guardar).
         if con_estado(|e| e.ticks % 200 == 0).unwrap_or(false) {
@@ -799,6 +806,7 @@ impl Hooks for InfoServidor {
         let (uuid, nombre) = (event.player, event.name.to_string());
         economia::al_salir(uuid);
         zonas::al_salir(uuid);
+        tp::al_salir(uuid);
         con_estado(|e| {
             e.con_equipos.remove(&uuid);
             e.enviado.remove(&nombre);
@@ -846,6 +854,7 @@ impl Hooks for InfoServidor {
         economia::comandos(event.commands);
         zonas::comandos(event.commands);
         clanes::comandos(event.commands);
+        tp::comandos(event.commands);
     }
 
     fn run_mod_command(&self, host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) -> Flow {
@@ -870,6 +879,9 @@ impl Hooks for InfoServidor {
             return Flow::Cancel;
         }
         if clanes::comando(host, event.source, event.command, rango != Rango::Usuario || es_op) {
+            return Flow::Cancel;
+        }
+        if tp::comando(host, event.source, event.command, rango != Rango::Usuario || es_op) {
             return Flow::Cancel;
         }
         Flow::Continue
@@ -936,6 +948,10 @@ impl Hooks for InfoServidor {
         if zonas::cancelar_dano(event.entity, event.kind, event.source.causing, event.victim.position) {
             return Flow::Cancel;
         }
+        // 1.7.0: un golpe cancela la cuenta atrás de /home, /tpa, /spawn…
+        if event.kind == "minecraft:player" {
+            tp::golpe(event.entity);
+        }
         Flow::Continue
     }
 
@@ -956,6 +972,14 @@ impl Hooks for InfoServidor {
     // 1.6.0: cada vez que el juego guarda el mundo (autoguardado, /save-all), también esto.
     fn level_save(&self, host: &mut dyn ServerHost, _event: &mut LevelSaveEvent<'_>) {
         guardar_todo(&*host);
+    }
+
+    // 1.7.0: al morir, las zonas del jugador pierden DTR y /back recuerda el lugar.
+    fn player_died(&self, host: &mut dyn ServerHost, event: &mut PlayerDiedEvent<'_>) {
+        if host.on(ID) {
+            tp::muerte(host, event.player);
+            zonas::muerte(host, event.player);
+        }
     }
 
     // Dinero por matar mobs hostiles.

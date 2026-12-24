@@ -9,6 +9,14 @@
 //! animales y clan. Por defecto, dentro de una zona nadie recibe daño, no nacen monstruos
 //! y las explosiones no rompen nada. Zonas del servidor (/zona servidor) para el spawn.
 //!
+//! 1.7.0: DTR (puntos de protección). Cada zona de jugador tiene puntos de DTR. Mientras
+//! tenga al menos 1, nadie de fuera puede romper, poner, abrir ni vaciar cubos. Cada vez
+//! que muere el dueño, un confiado o (si la zona lo permite) alguien de su clan, la zona
+//! pierde puntos. Con 0 o menos queda RAIDEABLE: cualquiera puede romper y abrir, las
+//! explosiones rompen y se puede pelear dentro. Tras la última muerte el DTR se queda
+//! congelado (por defecto 60 min) y luego recupera 1 punto cada 30 min hasta su máximo.
+//! Las zonas del servidor no tienen DTR. Todo se ajusta en zonas/ajustes.txt.
+//!
 //! Rendimiento: las zonas viven en memoria; los hooks de bloques solo recorren esa lista
 //! (sin leer archivos) y nunca esperan al candado.
 
@@ -49,6 +57,26 @@ defecto_explosiones=false
 defecto_animales=false
 # clan: true = los de tu clan pueden construir en tu zona sin /zona confiar
 defecto_clan=true
+
+# 1.7.0: DTR (puntos de protección de cada zona). Con 0 o menos la zona queda raideable.
+# false = sin DTR (las zonas nunca se pueden raidear).
+dtr_activo=true
+# DTR máximo de una zona: base + puntos por cada confiado, sin pasar del máximo.
+dtr_base=2
+dtr_por_confiado=1
+dtr_maximo=6
+# Cuántos puntos se pierden por cada muerte del dueño, un confiado o alguien del clan.
+dtr_por_muerte=1
+# Hasta dónde puede bajar (negativo = tarda más en volver a estar protegida).
+dtr_minimo=-3
+# true = solo cuentan las muertes a manos de otro jugador.
+dtr_solo_pvp=false
+# Minutos congelado tras la última muerte (no recupera nada mientras tanto):
+dtr_congelado_minutos=60
+# Luego recupera 1 punto cada tantos minutos:
+dtr_recuperar_minutos=30
+# Anunciar a todo el servidor cuando una zona queda raideable:
+dtr_anunciar=true
 ";
 
 /// 1.6.0: las opciones de una zona.
@@ -134,6 +162,12 @@ pub struct Zona {
     pub confiados: BTreeSet<String>,
     /// 1.6.0
     pub opciones: Opciones,
+    /// 1.7.0: puntos de DTR actuales.
+    pub dtr: i32,
+    /// 1.7.0: segundo del reloj en que acaba el congelado (empieza a recuperar).
+    pub congelado: u64,
+    /// 1.7.0: segundo del reloj del último punto recuperado.
+    pub ultimo_regen: u64,
 }
 
 impl Zona {
@@ -149,6 +183,48 @@ impl Zona {
     fn area(&self) -> i64 {
         (self.x2 - self.x1 + 1) as i64 * (self.z2 - self.z1 + 1) as i64
     }
+    /// 1.7.0: DTR máximo de la zona.
+    fn dtr_max(&self, d: &Dtr) -> i32 {
+        (d.base + d.por_confiado * self.confiados.len() as i32).min(d.maximo).max(1)
+    }
+    /// 1.7.0: sin DTR, cualquiera puede entrar a romper.
+    fn raideable(&self, d: &Dtr) -> bool {
+        d.activo && self.dueno != SERVIDOR && self.dtr <= 0
+    }
+    /// 1.7.0: ¿cuenta la muerte de este jugador para la zona?
+    fn es_miembro(&self, uuid: u128, nombre: &str) -> bool {
+        self.dueno != SERVIDOR
+            && (self.dueno == uuid
+                || self.confiados.contains(&nombre.to_lowercase())
+                || (self.opciones.clan && crate::clanes::mismo_clan(self.dueno, uuid)))
+    }
+}
+
+/// 1.7.0: ajustes del DTR.
+#[derive(Clone, Copy)]
+pub struct Dtr {
+    pub activo: bool,
+    pub base: i32,
+    pub por_confiado: i32,
+    pub maximo: i32,
+    pub por_muerte: i32,
+    pub minimo: i32,
+    pub solo_pvp: bool,
+    pub congelado: u64,
+    pub recuperar: u64,
+    pub anunciar: bool,
+}
+
+impl Default for Dtr {
+    fn default() -> Self {
+        Dtr { activo: true, base: 2, por_confiado: 1, maximo: 6, por_muerte: 1, minimo: -3, solo_pvp: false, congelado: 3600, recuperar: 1800, anunciar: true }
+    }
+}
+
+/// Muestra segundos como "1 h 05 min" o "12 min".
+fn duracion(seg: u64) -> String {
+    let m = seg.div_ceil(60);
+    if m >= 60 { format!("{} h {:02} min", m / 60, m % 60) } else { format!("{m} min") }
 }
 
 struct Ajustes {
@@ -159,6 +235,7 @@ struct Ajustes {
     max_zonas: usize,
     devolucion: i64,
     defecto: Opciones,
+    dtr: Dtr,
 }
 
 #[derive(Default)]
@@ -181,6 +258,8 @@ struct Estado {
     /// 1.6.0: jugadores conectados por id de entidad: (uuid, nombre en minúsculas, dimensión).
     /// Los ganchos de daño no tienen host: leen esto.
     jugadores: BTreeMap<i32, (u128, String, String)>,
+    /// 1.7.0: último golpe de otro jugador que recibió cada jugador (tick), para dtr_solo_pvp.
+    golpe_jugador: BTreeMap<u128, u64>,
 }
 
 static Z: Mutex<Option<Estado>> = Mutex::new(None);
@@ -201,9 +280,26 @@ fn centavos(s: &str) -> Option<i64> {
     (v.is_finite() && v >= 0.0).then(|| (v * 100.0).round() as i64)
 }
 
+fn si(v: &str) -> bool {
+    matches!(v, "true" | "1" | "si" | "sí" | "yes")
+}
+
+/// 1.7.0: las zonas que ya existían sin el archivo de ajustes nuevo también reciben las
+/// líneas del DTR (se añaden al final, sin tocar lo que el dueño cambió).
+fn completar_ajustes(host: &dyn ServerHost, texto: &str) {
+    if texto.is_empty() || texto.contains("dtr_activo") {
+        return;
+    }
+    if let Some(i) = AJUSTES_INICIAL.find("# 1.7.0: DTR") {
+        let nuevo = format!("{}\n{}", texto.trim_end(), &AJUSTES_INICIAL[i..]);
+        crate::escribir_archivo(host, AJUSTES, &nuevo);
+    }
+}
+
 fn leer_ajustes(host: &dyn ServerHost) -> Ajustes {
     let texto = crate::leer_archivo(host, AJUSTES, AJUSTES_INICIAL);
-    let mut a = Ajustes { herramienta: "minecraft:golden_hoe".into(), precio: 50, min: 5, max: 150, max_zonas: 3, devolucion: 50, defecto: Opciones::default() };
+    completar_ajustes(host, &texto);
+    let mut a = Ajustes { herramienta: "minecraft:golden_hoe".into(), precio: 50, min: 5, max: 150, max_zonas: 3, devolucion: 50, defecto: Opciones::default(), dtr: Dtr::default() };
     for l in texto.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
         let Some((k, v)) = l.split_once('=') else { continue };
         let v = v.trim();
@@ -214,6 +310,16 @@ fn leer_ajustes(host: &dyn ServerHost) -> Ajustes {
             "lado_maximo" => a.max = v.parse().unwrap_or(150).max(1),
             "max_zonas" => a.max_zonas = v.parse().unwrap_or(3),
             "devolucion" => a.devolucion = v.parse::<i64>().unwrap_or(50).clamp(0, 100),
+            "dtr_activo" => a.dtr.activo = si(v),
+            "dtr_base" => a.dtr.base = v.parse().unwrap_or(2),
+            "dtr_por_confiado" => a.dtr.por_confiado = v.parse().unwrap_or(1),
+            "dtr_maximo" => a.dtr.maximo = v.parse().unwrap_or(6).max(1),
+            "dtr_por_muerte" => a.dtr.por_muerte = v.parse().unwrap_or(1).max(0),
+            "dtr_minimo" => a.dtr.minimo = v.parse::<i32>().unwrap_or(-3).min(0),
+            "dtr_solo_pvp" => a.dtr.solo_pvp = si(v),
+            "dtr_congelado_minutos" => a.dtr.congelado = v.parse::<u64>().unwrap_or(60) * 60,
+            "dtr_recuperar_minutos" => a.dtr.recuperar = v.parse::<u64>().unwrap_or(30).max(1) * 60,
+            "dtr_anunciar" => a.dtr.anunciar = si(v),
             k if k.starts_with("defecto_") => {
                 a.defecto.set(&k["defecto_".len()..], v == "true" || v == "1" || v == "si" || v == "sí");
             }
@@ -255,6 +361,16 @@ fn cargar(host: &dyn ServerHost) {
             let confiados = p[10].split(',').filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect();
             // 1.6.0: las zonas de antes no tenían opciones: toman las de por defecto.
             let opciones = Opciones::leer(p.get(11).copied().unwrap_or(""), aj.defecto);
+            // 1.7.0: dtr=3;cong=…;reg=… (las zonas de antes empiezan con el DTR lleno).
+            let (mut dtr, mut congelado, mut ultimo_regen) = (None, 0u64, 0u64);
+            for par in p.get(12).copied().unwrap_or("").split(';') {
+                match par.split_once('=') {
+                    Some(("dtr", v)) => dtr = v.parse::<i32>().ok(),
+                    Some(("cong", v)) => congelado = v.parse().unwrap_or(0),
+                    Some(("reg", v)) => ultimo_regen = v.parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
             e.siguiente = e.siguiente.max(id + 1);
             e.zonas.push(Zona {
                 id,
@@ -269,7 +385,12 @@ fn cargar(host: &dyn ServerHost) {
                 costo,
                 confiados,
                 opciones,
+                dtr: 0,
+                congelado,
+                ultimo_regen,
             });
+            let z = e.zonas.last_mut().unwrap();
+            z.dtr = dtr.unwrap_or_else(|| z.dtr_max(&aj.dtr));
         }
         e.ajustes = Some(aj);
     });
@@ -281,11 +402,11 @@ fn guardar(host: &dyn ServerHost) {
             return None;
         }
         e.sucio = false;
-        let mut t = String::from("# id\tdueño\tnombre\tdimensión\tx1\tz1\tx2\tz2\tzona\tcosto\tconfiados\topciones (no editar con el servidor encendido)\n");
+        let mut t = String::from("# id\tdueño\tnombre\tdimensión\tx1\tz1\tx2\tz2\tzona\tcosto\tconfiados\topciones\tdtr (no editar con el servidor encendido)\n");
         for z in &e.zonas {
             let conf: Vec<&str> = z.confiados.iter().map(String::as_str).collect();
             t.push_str(&format!(
-                "{}\t{:032x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{:032x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\tdtr={};cong={};reg={}\n",
                 z.id,
                 z.dueno,
                 z.nombre_dueno,
@@ -297,7 +418,10 @@ fn guardar(host: &dyn ServerHost) {
                 z.nombre,
                 z.costo,
                 conf.join(","),
-                z.opciones.texto()
+                z.opciones.texto(),
+                z.dtr,
+                z.congelado,
+                z.ultimo_regen
             ));
         }
         Some(t)
@@ -349,6 +473,10 @@ fn prohibido(uuid: u128, nombre: &str, dim: &str, x: i32, z: i32) -> Option<Stri
         }
         let zona = e.zonas.iter().find(|zn| zn.dentro(dim, x, z))?;
         if zona.dueno == uuid || zona.confiados.contains(&n) {
+            return None;
+        }
+        // 1.7.0: sin DTR la zona está abierta a todos (raid).
+        if e.ajustes.as_ref().is_some_and(|a| zona.raideable(&a.dtr)) {
             return None;
         }
         // 1.6.0: los del clan del dueño, si la zona lo permite.
@@ -481,7 +609,8 @@ pub fn explosion(bloques: &mut Vec<[i32; 3]>) {
             return;
         }
         // Sin dimensión en la explosión: se protege cualquier zona con esas x/z.
-        bloques.retain(|b| !e.zonas.iter().any(|z| !z.opciones.explosiones && z.dentro_xz(b[0], b[2])));
+        let dtr = e.ajustes.as_ref().map(|a| a.dtr).unwrap_or_default();
+        bloques.retain(|b| !e.zonas.iter().any(|z| !z.opciones.explosiones && !z.raideable(&dtr) && z.dentro_xz(b[0], b[2])));
     });
 }
 
@@ -509,6 +638,10 @@ pub fn cancelar_dano(entity: i32, kind: &str, causa: i32, pos: [f64; 3]) -> bool
             if v.0 != a.0 && crate::clanes::sin_fuego_amigo(v.0, a.0) {
                 return true;
             }
+            // 1.7.0: para dtr_solo_pvp y el bloqueo de /home en combate.
+            if v.0 != a.0 {
+                e.golpe_jugador.insert(v.0, crate::TICK.load(std::sync::atomic::Ordering::Relaxed));
+            }
         }
         if e.zonas.is_empty() {
             return false;
@@ -519,6 +652,10 @@ pub fn cancelar_dano(entity: i32, kind: &str, causa: i32, pos: [f64; 3]) -> bool
             None => e.zonas.iter().find(|zn| zn.dentro_xz(x, z)),
         };
         let Some(zona) = zona else { return false };
+        // 1.7.0: en una zona raideable no hay protección: se pelea como afuera.
+        if e.ajustes.as_ref().is_some_and(|a| zona.raideable(&a.dtr)) {
+            return false;
+        }
         if kind == "minecraft:player" {
             if !zona.opciones.dano {
                 return true;
@@ -605,12 +742,22 @@ pub fn segundo(host: &mut dyn ServerHost, admins: BTreeSet<String>) {
     if !hay {
         return;
     }
+    recuperar_dtr(host);
     for p in host.players().server_players() {
         let Some(pos) = p.entity().position(&*host) else { continue };
         let dim = p.dimension(&*host).map(|d| d.to_string()).unwrap_or_default();
         let (x, z) = (pos[0].floor() as i32, pos[2].floor() as i32);
         let cambio = probar(|e| {
-            let ahora = e.zonas.iter().find(|zn| zn.dentro(&dim, x, z)).map(|zn| (zn.id, zn.nombre.clone(), zn.nombre_dueno.clone(), if !zn.opciones.dano { "  ·  zona segura" } else if !zn.opciones.pvp { "  ·  sin PvP" } else { "" }));
+            let dtr = e.ajustes.as_ref().map(|a| a.dtr).unwrap_or_default();
+            let ahora = e.zonas.iter().find(|zn| zn.dentro(&dim, x, z)).map(|zn| {
+                let extra = if zn.raideable(&dtr) {
+                    format!("  ·  ¡RAIDEABLE! (DTR {})", zn.dtr)
+                } else {
+                    let seg = if !zn.opciones.dano { "  ·  zona segura" } else if !zn.opciones.pvp { "  ·  sin PvP" } else { "" };
+                    if dtr.activo && zn.dueno != SERVIDOR { format!("{seg}  ·  DTR {}/{}", zn.dtr, zn.dtr_max(&dtr)) } else { seg.to_string() }
+                };
+                (zn.id, zn.nombre.clone(), zn.nombre_dueno.clone(), extra)
+            });
             let antes = e.donde.insert(p.uuid(), ahora.as_ref().map(|a| a.0)).flatten();
             if antes == ahora.as_ref().map(|a| a.0) {
                 return None;
@@ -619,12 +766,123 @@ pub fn segundo(host: &mut dyn ServerHost, admins: BTreeSet<String>) {
         })
         .flatten();
         match cambio {
-            Some(Some((_, nombre, dueno, segura))) => {
-                barra(host, p.uuid(), t(&format!("Entraste a «{nombre}» de {dueno}"), "aqua").append(t(&segura, "green")));
+            Some(Some((_, nombre, dueno, extra))) => {
+                let c = if extra.contains("RAIDEABLE") { "red" } else { "green" };
+                barra(host, p.uuid(), t(&format!("Entraste a «{nombre}» de {dueno}"), "aqua").append(t(&extra, c)));
             }
             Some(None) => barra(host, p.uuid(), t("Saliste de la zona protegida", "gray")),
             None => {}
         }
+    }
+}
+
+/// 1.7.0: cada segundo, las zonas que ya pasaron el congelado recuperan DTR.
+fn recuperar_dtr(host: &mut dyn ServerHost) {
+    let Some(reloj) = economia::reloj() else { return };
+    let avisos = probar(|e| {
+        let Some(d) = e.ajustes.as_ref().map(|a| a.dtr) else { return Vec::new() };
+        let mut avisos = Vec::new();
+        let mut cambio = false;
+        for z in e.zonas.iter_mut().filter(|z| z.dueno != SERVIDOR) {
+            let max = z.dtr_max(&d);
+            if z.dtr > max {
+                z.dtr = max;
+                cambio = true;
+            }
+            if !d.activo || z.dtr >= max || reloj < z.congelado || reloj < z.ultimo_regen + d.recuperar {
+                continue;
+            }
+            z.dtr += 1;
+            z.ultimo_regen = reloj;
+            cambio = true;
+            if z.dtr == 1 {
+                avisos.push((z.dueno, format!("Tu zona «{}» vuelve a estar protegida (DTR 1/{max}).", z.nombre)));
+            } else if z.dtr == max {
+                avisos.push((z.dueno, format!("Tu zona «{}» recuperó todo su DTR ({max}/{max}).", z.nombre)));
+            }
+        }
+        if cambio {
+            e.sucio = true;
+        }
+        avisos
+    })
+    .unwrap_or_default();
+    for (u, m) in avisos {
+        decir(host, u, t(&m, "green"));
+    }
+}
+
+/// 1.7.0: murió un jugador: sus zonas (como dueño, confiado o del clan) pierden DTR.
+pub fn muerte(host: &mut dyn ServerHost, uuid: u128) {
+    cargar(&*host);
+    let Some(reloj) = economia::reloj() else { return };
+    let nombre = host.player(uuid).and_then(|p| p.name(&*host)).unwrap_or_default();
+    let ahora = crate::TICK.load(std::sync::atomic::Ordering::Relaxed);
+    let cambios = con(|e| {
+        let Some(d) = e.ajustes.as_ref().map(|a| a.dtr) else { return Vec::new() };
+        if !d.activo || d.por_muerte == 0 {
+            return Vec::new();
+        }
+        // 15 segundos (300 ticks) desde el último golpe de otro jugador = muerte por PvP.
+        let pvp = e.golpe_jugador.remove(&uuid).is_some_and(|t| ahora.saturating_sub(t) <= 300);
+        if d.solo_pvp && !pvp {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for z in e.zonas.iter_mut().filter(|z| z.es_miembro(uuid, &nombre)) {
+            let antes = z.dtr;
+            z.dtr = (z.dtr - d.por_muerte).max(d.minimo);
+            z.congelado = reloj + d.congelado;
+            // El primer punto vuelve justo al acabar el congelado.
+            z.ultimo_regen = z.congelado.saturating_sub(d.recuperar);
+            let max = z.dtr_max(&d);
+            let miembros: Vec<String> = z.confiados.iter().cloned().collect();
+            out.push((z.dueno, z.nombre.clone(), z.nombre_dueno.clone(), antes, z.dtr, max, miembros, d));
+        }
+        if !out.is_empty() {
+            e.sucio = true;
+        }
+        out
+    });
+    for (dueno, zona, nombre_dueno, antes, ahora_dtr, max, miembros, d) in cambios {
+        let msg = format!(
+            "«{zona}» perdió DTR por la muerte de {nombre}: {ahora_dtr}/{max}. Empieza a recuperarse en {}.",
+            duracion(d.congelado)
+        );
+        let color = if ahora_dtr <= 0 { "red" } else { "yellow" };
+        let mut avisar = vec![dueno];
+        for p in host.players().server_players() {
+            let n = p.name(&*host).unwrap_or_default().to_lowercase();
+            if miembros.contains(&n) || (crate::clanes::mismo_clan(dueno, p.uuid()) && p.uuid() != dueno) {
+                avisar.push(p.uuid());
+            }
+        }
+        avisar.dedup();
+        for u in avisar {
+            decir(host, u, t(&msg, color));
+        }
+        if antes > 0 && ahora_dtr <= 0 && d.anunciar {
+            let mut pre = t("Zonas » ", "dark_red");
+            pre.style.bold = Some(true);
+            let linea = Text::literal("").append(pre).append(t(&format!("¡La zona «{zona}» de {nombre_dueno} está RAIDEABLE!"), "red"));
+            for p in host.players().server_players() {
+                let _ = p.tell(host, linea.clone());
+            }
+        }
+    }
+}
+
+/// 1.7.0: ¿recibió este jugador un golpe de otro jugador hace menos de `ticks`?
+pub fn en_combate(uuid: u128, ticks: u64) -> bool {
+    let ahora = crate::TICK.load(std::sync::atomic::Ordering::Relaxed);
+    probar(|e| e.golpe_jugador.get(&uuid).is_some_and(|t| ahora.saturating_sub(*t) <= ticks)).unwrap_or(false)
+}
+
+/// 1.7.0: para /sethome: ¿puede este jugador construir aquí? (no se ponen homes en zonas ajenas).
+pub fn puede_construir(uuid: u128, nombre: &str, dim: &str, x: i32, z: i32) -> Result<(), String> {
+    match prohibido(uuid, nombre, dim, x, z) {
+        Some(d) => Err(d),
+        None => Ok(()),
     }
 }
 
@@ -633,6 +891,7 @@ pub fn al_salir(uuid: u128) {
         e.seleccion.remove(&uuid);
         e.donde.remove(&uuid);
         e.ultimo_aviso.remove(&uuid);
+        e.golpe_jugador.remove(&uuid);
     });
 }
 
@@ -654,6 +913,8 @@ pub fn comandos(lista: &mut Vec<Command>) {
         "zona renombrar <nombre:word>",
         "zona servidor <nombre:word>",
         "zona todas",
+        "zona dtr",
+        "zona dtr <valor:word>",
     ] {
         lista.push(Command::new(u).alias("claim"));
     }
@@ -725,6 +986,9 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
                 costo: 0,
                 confiados: BTreeSet::new(),
                 opciones: defecto,
+                dtr: 0,
+                congelado: 0,
+                ultimo_regen: 0,
             };
             let (ancho, largo) = (zona.x2 - zona.x1 + 1, zona.z2 - zona.z1 + 1);
             if !del_servidor && (ancho < min || largo < min || ancho > max || largo > max) {
@@ -747,6 +1011,7 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
             }
             con(|e| {
                 let mut zona = zona;
+                zona.dtr = zona.dtr_max(&e.ajustes.as_ref().map(|a| a.dtr).unwrap_or_default());
                 zona.id = e.siguiente;
                 zona.costo = costo;
                 e.siguiente += 1;
@@ -791,7 +1056,7 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
                     uuid,
                     t(
                         &format!(
-                            "«{}» de {} · ({}, {}) a ({}, {}) · {}×{} · confiados: {} · /zona opciones",
+                            "«{}» de {} · ({}, {}) a ({}, {}) · {}×{} · confiados: {} · /zona opciones · /zona dtr",
                             zn.nombre,
                             zn.nombre_dueno,
                             zn.x1,
@@ -926,6 +1191,52 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
                     uuid,
                     t(&format!("#{} «{}» de {} · {} · centro ({}, {})", zn.id, zn.nombre, zn.nombre_dueno, zn.dim.trim_start_matches("minecraft:"), (zn.x1 + zn.x2) / 2, (zn.z1 + zn.z2) / 2), "gray"),
                 );
+            }
+        }
+        Some("dtr") => {
+            let (d, reloj) = (con(|e| e.ajustes.as_ref().map(|a| a.dtr).unwrap_or_default()), economia::reloj().unwrap_or(0));
+            if !d.activo {
+                decir(host, uuid, t("El DTR está desactivado en este servidor: las zonas nunca se pueden raidear.", "gray"));
+                return true;
+            }
+            if let Some(v) = arg(cmd, "valor") {
+                if !es_admin {
+                    decir(host, uuid, t("Solo Owner y Admin pueden cambiar el DTR.", "red"));
+                    return true;
+                }
+                let Some(zn) = aqui.as_ref().filter(|z| z.dueno != SERVIDOR) else {
+                    decir(host, uuid, t("Párate dentro de una zona de jugador.", "red"));
+                    return true;
+                };
+                let max = zn.dtr_max(&d);
+                let nuevo = if v == "max" { max } else { v.parse::<i32>().unwrap_or(max) }.clamp(d.minimo, max);
+                con(|e| {
+                    if let Some(z) = e.zonas.iter_mut().find(|z| z.id == zn.id) {
+                        z.dtr = nuevo;
+                        z.congelado = 0;
+                    }
+                });
+                guardar(&*host);
+                decir(host, uuid, t(&format!("DTR de «{}»: {nuevo}/{max}.", zn.nombre), "green"));
+                return true;
+            }
+            let lista: Vec<Zona> = match &aqui {
+                Some(z) if z.dueno != SERVIDOR => vec![z.clone()],
+                _ => con(|e| e.zonas.iter().filter(|z| z.es_miembro(uuid, &nombre)).cloned().collect()),
+            };
+            if lista.is_empty() {
+                decir(host, uuid, t("No estás en una zona de jugador ni tienes zonas.", "gray"));
+            }
+            for zn in lista {
+                let max = zn.dtr_max(&d);
+                let estado = if zn.raideable(&d) { "RAIDEABLE" } else if zn.dtr >= max { "lleno" } else { "recuperando" };
+                let mut l = t(&format!("«{}» de {} · DTR {}/{} · {estado}", zn.nombre, zn.nombre_dueno, zn.dtr, max), if zn.raideable(&d) { "red" } else { "aqua" });
+                if zn.dtr < max {
+                    let falta = if reloj < zn.congelado { zn.congelado - reloj } else { (zn.ultimo_regen + d.recuperar).saturating_sub(reloj) };
+                    let txt = if reloj < zn.congelado { format!(" · congelado {}", duracion(falta)) } else { format!(" · +1 en {}", duracion(falta)) };
+                    l = l.append(t(&txt, "gray"));
+                }
+                decir(host, uuid, l);
             }
         }
         Some("cancelar") => {

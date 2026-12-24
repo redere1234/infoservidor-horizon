@@ -6,7 +6,9 @@ Plugin **solo de servidor** para Horizon: los jugadores no instalan nada.
 - Tab con título, ping y TPS. Rangos Owner, Admin y Usuario sobre la cabeza, en el Tab y en el chat.
 - Economía: `/dinero`, `/pagar`, `/baltop`, `/tienda`, subasta `/ah` con buzón.
 - Zonas protegidas que se compran con el Marcador de zona, **con opciones**.
+- **DTR en las zonas**: cada muerte resta puntos; sin puntos la zona se puede raidear.
 - **Clanes** con banco, chat propio y sin fuego amigo.
+- **/home, /tpa, /back y /spawn** con cuenta atrás y bloqueo en combate.
 - Todo se guarda sin perder nada (ver abajo).
 
 ## Zonas
@@ -36,6 +38,39 @@ Opciones de cada zona (por defecto en `zonas/ajustes.txt`, `defecto_...`):
 
 Las zonas creadas antes de la 1.6.0 toman las opciones por defecto.
 
+## DTR y raids (1.7.0)
+
+Cada zona de jugador tiene puntos de **DTR**. Mientras tenga 1 o más, nadie de fuera puede romper, poner, abrir cofres ni vaciar cubos.
+
+- Cada vez que muere el **dueño**, un **confiado** o alguien de su **clan** (si la opción `clan` está en sí), la zona pierde 1 punto.
+- Con **0 o menos** la zona queda **RAIDEABLE**: cualquiera puede romper y abrir, las explosiones rompen y se puede pelear dentro aunque sea zona segura. Se anuncia a todo el servidor.
+- Tras la última muerte el DTR queda **congelado 60 min**; luego recupera **1 punto cada 30 min** hasta el máximo.
+- Máximo: 2 + 1 por cada confiado, hasta 6. Puede bajar hasta -3 (tarda más en volver).
+- Las zonas del servidor no tienen DTR.
+
+| Comando | Qué hace |
+|---|---|
+| `/zona dtr` | DTR de la zona donde estás (o de tus zonas) y cuánto falta para recuperar |
+| `/zona dtr <número\|max>` | Pone el DTR de la zona donde estás. Owner/Admin |
+
+Todo se ajusta en `zonas/ajustes.txt` (`dtr_activo`, `dtr_base`, `dtr_por_confiado`, `dtr_maximo`, `dtr_por_muerte`, `dtr_minimo`, `dtr_solo_pvp`, `dtr_congelado_minutos`, `dtr_recuperar_minutos`, `dtr_anunciar`). Si ya tenías el archivo, las líneas nuevas se añaden solas al final. Las zonas que ya existían empiezan con el DTR lleno.
+
+## Casas y teletransportes (1.7.0)
+
+| Comando | Qué hace |
+|---|---|
+| `/sethome [nombre]` · `/home [nombre]` · `/delhome <nombre>` · `/homes` | Casas (3 por jugador, 10 Owner/Admin) |
+| `/tpa <jugador>` · `/tpahere <jugador>` | Pide ir a él o que venga a ti |
+| `/tpaccept [jugador]` · `/tpdeny` · `/tpcancel` | Aceptar, rechazar o cancelar (vencen al minuto) |
+| `/tptoggle` | No recibir solicitudes |
+| `/back` | Vuelve a donde moriste o a donde estabas antes de viajar |
+| `/spawn` · `/setspawn` | Ir al spawn · ponerlo (Owner/Admin) |
+
+- Cuenta atrás de 3 s: si te mueves o te pegan, se cancela. Owner y Admin viajan al instante.
+- No se puede viajar 15 s después de recibir un golpe de otro jugador (nada de huir de una pelea).
+- No se pueden poner casas dentro de zonas ajenas.
+- Ajustes en `tp/ajustes.txt`; datos en `tp/homes.txt` y `tp/spawn.txt` (con copia `.bak` y respaldos como lo demás).
+
 ## Clanes
 
 | Comando | Qué hace |
@@ -59,7 +94,7 @@ Desde la 1.6.0 lo que se pone en `/ah` **ya no se anuncia en el chat**; solo lo 
 
 Todo vive en `horizon-mod-data/infoservidor/`:
 
-- `economia/` saldos, subastas, buzón, avisos, reloj · `zonas/zonas.txt` · `clanes/clanes.txt` · `rangos.txt`.
+- `economia/` saldos, subastas, buzón, avisos, reloj · `zonas/zonas.txt` · `clanes/clanes.txt` · `tp/homes.txt` · `tp/spawn.txt` · `rangos.txt`.
 - Cada archivo de datos tiene una copia `.bak` idéntica. Si el principal aparece vacío, se usa la copia.
 - Si un archivo no se puede leer (por ejemplo, el mundo aún no abrió), el plugin **no lo da por cargado y nunca guarda encima**: lo reintenta. Antes de la 1.6.0 eso podía borrar los saldos.
 - Si una escritura falla, se reintenta cada 10 segundos.
@@ -69,7 +104,7 @@ Todo vive en `horizon-mod-data/infoservidor/`:
 
 ## Instalación
 
-Pon `infoservidor-1.6.0.hmod` (de Releases) en la carpeta `horizon-mods` del **servidor**. Quita la versión anterior. Hecho para Horizon Nightly 2026-12-20 (SDK `c666da0`).
+Pon `infoservidor-1.7.0.hmod` (de Releases) en la carpeta `horizon-mods` del **servidor**. Quita la versión anterior. Hecho para Horizon Nightly 2026-12-20 (SDK `c666da0`).
 
 ## Créditos
 

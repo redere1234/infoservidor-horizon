@@ -1077,6 +1077,14 @@ fn recoger_buzon(host: &mut dyn ServerHost, uuid: u128) {
     decir(host, uuid, t(&format!("Recogiste {dados} objeto(s) de tu buzón."), "green"));
 }
 
+/// 1.7.0: segundos con el servidor encendido (se guarda): lo usan el DTR de las zonas y /home.
+/// None si la economía aún no cargó o está ocupada.
+pub fn reloj() -> Option<u64> {
+    let g = ECO.try_lock().ok()?;
+    let e = g.as_ref()?;
+    e.cargado.then_some(e.reloj)
+}
+
 /// Cada segundo: avanza el reloj; cada minuto manda al buzón lo que venció.
 pub fn segundo(host: &mut dyn ServerHost) {
     let Ok(mut g) = ECO.try_lock() else { return };
