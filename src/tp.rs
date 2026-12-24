@@ -3,8 +3,9 @@
 //! - `/sethome [nombre]`, `/home [nombre]`, `/delhome <nombre>`, `/homes`.
 //! - `/tpa <jugador>` (tú vas a él), `/tpahere <jugador>` (él viene a ti), `/tpaccept`,
 //!   `/tpdeny`, `/tpcancel`, `/tptoggle` (no recibir solicitudes).
-//! - `/back` (al lugar de tu muerte o de antes del último teletransporte), `/spawn` y
-//!   `/setspawn` (Owner/Admin).
+//! - `/spawn` y `/setspawn` (staff).
+//! - 1.8.0: sin `/back`. `/rtp` te lleva a un sitio al azar del Overworld, fuera de la
+//!   Warzone y de los claims. `/f sethome` y `/f home`: la casa del clan (dentro de su claim).
 //!
 //! Antes de viajar hay una cuenta atrás (por defecto 3 s): si te mueves o te pegan, se
 //! cancela. No se puede viajar en combate (15 s desde el último golpe de otro jugador) y
@@ -19,6 +20,7 @@ use mod_api::*;
 const HOMES: &str = "tp/homes.txt";
 const SPAWN: &str = "tp/spawn.txt";
 const AJUSTES: &str = "tp/ajustes.txt";
+const FHOMES: &str = "tp/fhomes.txt";
 
 const AJUSTES_INICIAL: &str = "\
 # Casas y teletransportes
@@ -33,8 +35,16 @@ enfriamiento=10
 combate=15
 # Segundos que dura una solicitud de /tpa:
 tpa_expira=60
-# true = /back también lleva al lugar donde moriste:
-back_muerte=true
+";
+
+/// 1.8.0: se añade solo a un archivo de ajustes viejo.
+const AJUSTES_RTP: &str = "\
+# 1.8.0 /rtp: distancia al centro (0,0) mínima y máxima, y segundos entre usos:
+rtp_min=500
+rtp_max=5000
+rtp_enfriamiento=300
+# Segundos quieto antes de /f home:
+espera_fhome=10
 ";
 
 #[derive(Clone)]
@@ -61,7 +71,10 @@ struct Ajustes {
     enfriamiento: u64,
     combate: u64,
     tpa_expira: u64,
-    back_muerte: bool,
+    rtp_min: i32,
+    rtp_max: i32,
+    rtp_enfriamiento: u64,
+    espera_fhome: u64,
 }
 
 /// Una solicitud de /tpa: `de` pide; si `aqui`, el otro viene hacia `de`.
@@ -90,8 +103,11 @@ struct Estado {
     /// Solicitudes recibidas por cada jugador (la más nueva al final).
     solicitudes: BTreeMap<u128, Vec<Solicitud>>,
     viajes: BTreeMap<u128, Viaje>,
-    back: BTreeMap<u128, Lugar>,
     ultimo_viaje: BTreeMap<u128, u64>,
+    /// 1.8.0: casa de cada clan.
+    fhomes: BTreeMap<u64, Lugar>,
+    /// 1.8.0: último /rtp de cada jugador (segundo).
+    ultimo_rtp: BTreeMap<u128, u64>,
     sin_tpa: std::collections::BTreeSet<u128>,
     /// Golpes recibidos durante una cuenta atrás (ids de entidad).
     golpeados: std::collections::BTreeSet<i32>,
@@ -111,8 +127,12 @@ fn probar<R>(f: impl FnOnce(&mut Estado) -> R) -> Option<R> {
 }
 
 fn ajustes(host: &dyn ServerHost) -> Ajustes {
-    let texto = crate::leer_archivo(host, AJUSTES, AJUSTES_INICIAL);
-    let mut a = Ajustes { max_homes: 3, max_homes_admin: 10, espera: 3, enfriamiento: 10, combate: 15, tpa_expira: 60, back_muerte: true };
+    let inicial = format!("{AJUSTES_INICIAL}{AJUSTES_RTP}");
+    let texto = crate::leer_archivo(host, AJUSTES, &inicial);
+    if !texto.is_empty() && !texto.contains("rtp_min") {
+        crate::escribir_archivo(host, AJUSTES, &format!("{}\n{AJUSTES_RTP}", texto.trim_end()));
+    }
+    let mut a = Ajustes { max_homes: 3, max_homes_admin: 10, espera: 3, enfriamiento: 10, combate: 15, tpa_expira: 60, rtp_min: 500, rtp_max: 5000, rtp_enfriamiento: 300, espera_fhome: 10 };
     for l in texto.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
         let Some((k, v)) = l.split_once('=') else { continue };
         let v = v.trim();
@@ -123,7 +143,10 @@ fn ajustes(host: &dyn ServerHost) -> Ajustes {
             "enfriamiento" => a.enfriamiento = v.parse().unwrap_or(10),
             "combate" => a.combate = v.parse().unwrap_or(15),
             "tpa_expira" => a.tpa_expira = v.parse().unwrap_or(60).max(10),
-            "back_muerte" => a.back_muerte = matches!(v, "true" | "1" | "si" | "sí"),
+            "rtp_min" => a.rtp_min = v.parse().unwrap_or(500).max(0),
+            "rtp_max" => a.rtp_max = v.parse().unwrap_or(5000).max(1),
+            "rtp_enfriamiento" => a.rtp_enfriamiento = v.parse().unwrap_or(300),
+            "espera_fhome" => a.espera_fhome = v.parse().unwrap_or(10),
             _ => {}
         }
     }
@@ -134,7 +157,7 @@ fn cargar(host: &dyn ServerHost) {
     if con(|e| e.cargado) {
         return;
     }
-    let (Some(h), Some(s)) = (crate::leer_datos(host, HOMES), crate::leer_datos(host, SPAWN)) else { return };
+    let (Some(h), Some(s), Some(f)) = (crate::leer_datos(host, HOMES), crate::leer_datos(host, SPAWN), crate::leer_datos(host, FHOMES)) else { return };
     con(|e| {
         if e.cargado {
             return;
@@ -148,12 +171,18 @@ fn cargar(host: &dyn ServerHost) {
             let (Ok(u), Some(lugar)) = (u128::from_str_radix(p[0], 16), Lugar::leer(&p[2..])) else { continue };
             e.homes.entry(u).or_default().insert(p[1].to_lowercase(), lugar);
         }
+        for l in f.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let p: Vec<&str> = l.split('\t').collect();
+            if let (Some(Ok(id)), Some(lugar)) = (p.first().map(|v| v.parse::<u64>()), Lugar::leer(&p[1.min(p.len())..])) {
+                e.fhomes.insert(id, lugar);
+            }
+        }
         e.spawn = s.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).and_then(|l| Lugar::leer(&l.split('\t').collect::<Vec<_>>()));
     });
 }
 
 fn guardar(host: &dyn ServerHost) {
-    let Some((h, s)) = con(|e| {
+    let Some((h, s, f)) = con(|e| {
         if !e.cargado {
             return None;
         }
@@ -169,11 +198,15 @@ fn guardar(host: &dyn ServerHost) {
             s.push_str(&l.texto());
             s.push('\n');
         }
-        Some((h, s))
+        let mut f = String::from("# clan\tdimensión\tx\ty\tz\tyaw\tpitch\n");
+        for (id, l) in &e.fhomes {
+            f.push_str(&format!("{id}\t{}\n", l.texto()));
+        }
+        Some((h, s, f))
     }) else {
         return;
     };
-    if !(crate::escribir_datos(host, HOMES, &h) && crate::escribir_datos(host, SPAWN, &s)) {
+    if !(crate::escribir_datos(host, HOMES, &h) && crate::escribir_datos(host, SPAWN, &s) && crate::escribir_datos(host, FHOMES, &f)) {
         con(|e| e.sucio = true);
     }
 }
@@ -214,20 +247,19 @@ fn buscar(host: &dyn ServerHost, nombre: &str) -> Option<PlayerRef> {
 }
 
 fn mover(host: &mut dyn ServerHost, p: PlayerRef, l: &Lugar) -> bool {
-    let antes = lugar_de(&*host, p);
-    let ok = p.entity().teleport_to_level(host, &l.dim, l.pos, Some(l.rot));
-    if ok {
-        if let Some(a) = antes {
-            con(|e| e.back.insert(p.uuid(), a));
-        }
-    }
-    ok
+    p.entity().teleport_to_level(host, &l.dim, l.pos, Some(l.rot))
 }
 
 /// Empieza un viaje (con cuenta atrás si hace falta). `admin` viaja al instante.
 fn viajar(host: &mut dyn ServerHost, p: PlayerRef, destino: Lugar, que: &str, admin: bool) {
+    let espera = ajustes(&*host).espera;
+    viajar_con(host, p, destino, que, admin, espera);
+}
+
+fn viajar_con(host: &mut dyn ServerHost, p: PlayerRef, destino: Lugar, que: &str, admin: bool, espera: u64) {
     let uuid = p.uuid();
-    let a = ajustes(&*host);
+    let mut a = ajustes(&*host);
+    a.espera = espera;
     if !admin && crate::zonas::en_combate(uuid, a.combate * 20) {
         decir(host, uuid, t(&format!("Estás en combate: espera {} s sin recibir golpes de jugadores.", a.combate), "red"));
         return;
@@ -337,19 +369,9 @@ pub fn golpe(entity: i32) {
     });
 }
 
-/// Al morir: /back lleva al sitio de la muerte; se cancela el viaje pendiente.
-pub fn muerte(host: &mut dyn ServerHost, uuid: u128) {
-    let Some(p) = host.player(uuid) else { return };
-    let lugar = lugar_de(&*host, p);
-    let back = ajustes(&*host).back_muerte;
-    con(|e| {
-        e.viajes.remove(&uuid);
-        if back {
-            if let Some(l) = lugar {
-                e.back.insert(uuid, l);
-            }
-        }
-    });
+/// Al morir se cancela el viaje pendiente.
+pub fn muerte(_host: &mut dyn ServerHost, uuid: u128) {
+    let _ = probar(|e| e.viajes.remove(&uuid));
 }
 
 pub fn al_salir(uuid: u128) {
@@ -378,7 +400,7 @@ pub fn comandos(lista: &mut Vec<Command>) {
     lista.push(Command::new("tpdeny"));
     lista.push(Command::new("tpcancel"));
     lista.push(Command::new("tptoggle"));
-    lista.push(Command::new("back"));
+    lista.push(Command::new("rtp").alias("wild"));
     lista.push(Command::new("spawn"));
     lista.push(Command::new("setspawn"));
 }
@@ -390,9 +412,9 @@ fn arg(cmd: &CommandInvocation, n: &str) -> Option<String> {
     }
 }
 
-const RAICES: [&str; 12] = ["sethome", "home", "delhome", "homes", "tpa", "tpahere", "tpaccept", "tpdeny", "tpcancel", "tptoggle", "back", "spawn"];
+const RAICES: [&str; 13] = ["sethome", "home", "delhome", "homes", "tpa", "tpahere", "tpaccept", "tpdeny", "tpcancel", "tptoggle", "rtp", "wild", "spawn"];
 
-pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvocation, es_admin: bool) -> bool {
+pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvocation, es_admin: bool, casas_extra: usize) -> bool {
     let raiz = cmd.literals.first().map(|s| s.trim_start_matches('/').to_lowercase()).unwrap_or_default();
     if !RAICES.contains(&raiz.as_str()) && raiz != "setspawn" {
         return false;
@@ -415,7 +437,7 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
                 return true;
             }
             let a = ajustes(&*host);
-            let max = if es_admin { a.max_homes_admin } else { a.max_homes };
+            let max = if es_admin { a.max_homes_admin } else { a.max_homes + casas_extra };
             let (tiene, existe) = con(|e| e.homes.get(&uuid).map(|h| (h.len(), h.contains_key(&casa))).unwrap_or((0, false)));
             if !existe && tiene >= max {
                 decir(host, uuid, t(&format!("Ya tienes {tiene} casas (máximo {max}). Borra una con /delhome <nombre>."), "red"));
@@ -558,13 +580,7 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
             });
             decir(host, uuid, t(if ahora { "Ya no recibes solicitudes de /tpa." } else { "Vuelves a recibir solicitudes de /tpa." }, "yellow"));
         }
-        "back" => {
-            let l = con(|e| e.back.get(&uuid).cloned());
-            match l {
-                Some(l) => viajar(host, p, l, "tu último lugar", es_admin),
-                None => decir(host, uuid, t("No hay un lugar al que volver.", "red")),
-            }
-        }
+        "rtp" | "wild" => rtp(host, p, es_admin),
         "spawn" => {
             let l = con(|e| e.spawn.clone());
             match l {
@@ -585,4 +601,118 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
         _ => {}
     }
     true
+}
+
+// ---------------------------------------------------------------- 1.8.0: /rtp y casa del clan
+
+/// Número al azar sencillo (xorshift) a partir del reloj y del jugador.
+fn azar(semilla: &mut u64) -> u64 {
+    let mut x = *semilla;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *semilla = x;
+    x
+}
+
+fn rtp(host: &mut dyn ServerHost, p: PlayerRef, es_admin: bool) {
+    let uuid = p.uuid();
+    let a = ajustes(&*host);
+    let dim = p.dimension(&*host).map(|d| d.to_string()).unwrap_or_default();
+    if dim != "minecraft:overworld" {
+        decir(host, uuid, t("/rtp solo funciona en el Overworld.", "red"));
+        return;
+    }
+    let seg = con(|e| e.segundos);
+    if !es_admin {
+        if let Some(u) = con(|e| e.ultimo_rtp.get(&uuid).copied()) {
+            if seg < u + a.rtp_enfriamiento {
+                decir(host, uuid, t(&format!("Espera {} para volver a usar /rtp.", tiempo(u + a.rtp_enfriamiento - seg)), "red"));
+                return;
+            }
+        }
+        if crate::zonas::en_combate(uuid, a.combate * 20) {
+            decir(host, uuid, t(&format!("Estás en combate: espera {} s.", a.combate), "red"));
+            return;
+        }
+    }
+    let Some(nivel) = p.level(&*host) else { return };
+    let nombre = p.name(&*host).unwrap_or_default();
+    let (min, max) = (a.rtp_min.min(a.rtp_max - 1).max(0), a.rtp_max);
+    let mut semilla = (crate::TICK.load(std::sync::atomic::Ordering::Relaxed) ^ (uuid as u64) ^ ((uuid >> 64) as u64)) | 1;
+    for _ in 0..10 {
+        let mut coord = || {
+            let r = min + (azar(&mut semilla) % (max - min).max(1) as u64) as i32;
+            if azar(&mut semilla) % 2 == 0 { r } else { -r }
+        };
+        let (x, z) = (coord(), coord());
+        if !matches!(crate::zonas::lugar(uuid, &nombre, &dim, x, z), crate::zonas::Lugar::Libre) {
+            continue;
+        }
+        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+        if !nivel.load_chunk(host, [cx, cz]) {
+            continue;
+        }
+        let Some(alturas) = nivel.chunk_ref(&*host, [cx, cz]).and_then(|c| c.heightmap(&*host, Heightmap::MotionBlocking)) else { continue };
+        let i = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
+        let Some(y) = alturas.get(i).map(|h| *h as i32) else { continue };
+        let suelo = nivel.block(&*host, [x, y - 1, z]).map(|b| b.id(&*host)).unwrap_or_default();
+        if y <= 62 || suelo.contains("water") || suelo.contains("lava") || suelo.contains("magma") || suelo.contains("cactus") || suelo.contains("fire") {
+            continue;
+        }
+        con(|e| e.ultimo_rtp.insert(uuid, seg));
+        let destino = Lugar { dim: dim.clone(), pos: [x as f64 + 0.5, y as f64, z as f64 + 0.5], rot: p.entity().rotation(&*host).unwrap_or([0.0, 0.0]) };
+        viajar_con(host, p, destino, &format!("({x}, {y}, {z})"), es_admin, a.espera);
+        return;
+    }
+    decir(host, uuid, t("No encontré un sitio seguro; prueba otra vez.", "red"));
+}
+
+fn tiempo(s: u64) -> String {
+    if s >= 60 { format!("{} min {} s", s / 60, s % 60) } else { format!("{s} s") }
+}
+
+/// /f sethome y /f home.
+pub fn comando_f(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvocation, es_admin: bool) {
+    cargar(&*host);
+    let CommandSource::Player { player: p, .. } = src else { return };
+    let p = *p;
+    let uuid = p.uuid();
+    let nombre = p.name(&*host).unwrap_or_default();
+    let Some((clan, cnombre, lider, _)) = crate::clanes::clan_de(uuid) else {
+        decir(host, uuid, t("No estás en ningún clan.", "red"));
+        return;
+    };
+    let Some(l) = lugar_de(&*host, p) else { return };
+    let (x, z) = (l.pos[0].floor() as i32, l.pos[2].floor() as i32);
+    match cmd.literals.get(1).map(String::as_str) {
+        Some("sethome") => {
+            if lider != uuid && !es_admin {
+                decir(host, uuid, t("Solo el líder pone la casa del clan.", "red"));
+                return;
+            }
+            if !matches!(crate::zonas::lugar(uuid, &nombre, &l.dim, x, z), crate::zonas::Lugar::Claim(c, _) if c == clan) {
+                decir(host, uuid, t("La casa del clan tiene que estar dentro de vuestro claim.", "red"));
+                return;
+            }
+            con(|e| e.fhomes.insert(clan, l));
+            guardar(&*host);
+            decir(host, uuid, t(&format!("Casa de «{cnombre}» puesta aquí. Id con /f home."), "green"));
+        }
+        Some("home") => {
+            let Some(casa) = con(|e| e.fhomes.get(&clan).cloned()) else {
+                decir(host, uuid, t("Tu clan no tiene casa. El líder la pone con /f sethome.", "red"));
+                return;
+            };
+            if let crate::zonas::Lugar::Claim(c, false) = crate::zonas::lugar(uuid, &nombre, &l.dim, x, z) {
+                if c != clan && !es_admin {
+                    decir(host, uuid, t("No puedes usar /f home desde el terreno de otro clan.", "red"));
+                    return;
+                }
+            }
+            let espera = ajustes(&*host).espera_fhome;
+            viajar_con(host, p, casa, &format!("la casa de «{cnombre}»"), es_admin, espera);
+        }
+        _ => {}
+    }
 }

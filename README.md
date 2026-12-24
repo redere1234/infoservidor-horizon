@@ -3,72 +3,75 @@
 Plugin **solo de servidor** para Horizon: los jugadores no instalan nada.
 
 - Scoreboard por jugador (rango, clan, dinero, ping, online, K/M, K/D, tiempo).
-- Tab con título, ping y TPS. Rangos Owner, Admin y Usuario sobre la cabeza, en el Tab y en el chat.
+- Tab con título, ping y TPS. Rangos sobre la cabeza, en el Tab y en el chat.
 - Economía: `/dinero`, `/pagar`, `/baltop`, `/tienda`, subasta `/ah` con buzón.
-- Zonas protegidas que se compran con el Marcador de zona, **con opciones**.
-- **DTR en las zonas**: cada muerte resta puntos; sin puntos la zona se puede raidear.
+- **Modo Factions estilo HCF**: claims del clan con azada, DTR, raids, Safezone y Warzone.
+- **7 rangos**: Owner, Admin, Mod, Helper, MVP, VIP y Usuario.
 - **Clanes** con banco, chat propio y sin fuego amigo.
-- **/home, /tpa, /back y /spawn** con cuenta atrás y bloqueo en combate.
+- **/home, /tpa, /rtp, /spawn y /f home** con cuenta atrás y bloqueo en combate.
 - Todo se guarda sin perder nada (ver abajo).
 
-## Zonas
+## Factions (estilo HCF) — 1.8.0
 
-`/zona` te da el Marcador: clic izquierdo = esquina 1, clic derecho = esquina 2. Luego `/zona crear <nombre>`.
+El terreno es **del clan**. Se reclama con el **Marcador de claim** (una azada de oro), como en los servidores HCF.
 
-| Comando | Qué hace |
-|---|---|
-| `/zona opciones` | Muestra las opciones de la zona donde estás |
-| `/zona opcion <opción> <si\|no>` | Cambia una opción (solo el dueño, Owner o Admin) |
-| `/zona confiar <jugador>` / `/zona quitar <jugador>` | Quién puede construir |
-| `/zona renombrar <nombre>` | Cambia el nombre |
-| `/zona info`, `/zona lista`, `/zona borrar`, `/zona cancelar` | Lo de siempre |
-| `/zona servidor <nombre>` | Zona del servidor, gratis y sin límites (spawn, tiendas…). Owner/Admin |
-| `/zona todas` | Todas las zonas del servidor. Owner/Admin |
+1. `/f crear <nombre> <etiqueta>` y metéis dinero en el banco con `/f depositar <cantidad>`.
+2. El líder usa `/f claim` y recibe el Marcador: **clic izquierdo** = esquina 1, **clic derecho** = esquina 2.
+3. **Agachado + clic izquierdo** compra el claim (se paga del banco del clan). **Agachado + clic derecho** borra la selección. También vale `/f claim confirmar`.
 
-Opciones de cada zona (por defecto en `zonas/ajustes.txt`, `defecto_...`):
+Reglas del terreno:
 
-| Opción | Por defecto | Si está en **no** |
-|---|---|---|
-| `dano` | no | Nadie recibe daño dentro: caídas, mobs, fuego, lava, flechas, jugadores |
-| `pvp` | no | Los jugadores no se pueden pegar dentro |
-| `monstruos` | no | No nacen mobs hostiles dentro |
-| `explosiones` | no | Las explosiones no rompen bloques dentro |
-| `animales` | no | Solo el dueño y sus confiados pueden lastimar animales, aldeanos y mascotas |
-| `clan` | sí | (en **sí**) los de tu clan construyen sin `/zona confiar` |
+- Solo en el Overworld, fuera de la **Warzone** (300 bloques alrededor de 0,0) y a 5 bloques o más de otros clanes. 3 claims por clan, lados de 5 a 150.
+- Dentro de un claim **se recibe daño, hay PvP, nacen monstruos y se puede pegar a los animales**, como afuera. Lo que protege es que nadie de fuera rompe, pone, abre cofres ni vacía cubos, y las explosiones no rompen.
+- `/zona confiar <jugador>` deja construir a alguien que no es del clan.
 
-Las zonas creadas antes de la 1.6.0 toman las opciones por defecto.
+### DTR (Deaths Till Raidable)
 
-## DTR y raids (1.7.0)
+- DTR del clan = **1.1 por miembro**, máximo **5.5**.
+- Cada muerte de un miembro resta **1.0** y **congela** la recuperación **45 min**. Luego sube **0.1 cada 3 min**. Mínimo **-3**.
+- Con **0 o menos** el clan está **RAIDEABLE**: cualquiera rompe, abre y las explosiones rompen en todos sus claims. Se anuncia a todo el servidor.
+- `/f dtr` muestra el DTR y cuánto falta. `/f who [clan]` muestra miembros, banco, DTR y claims.
 
-Cada zona de jugador tiene puntos de **DTR**. Mientras tenga 1 o más, nadie de fuera puede romper, poner, abrir cofres ni vaciar cubos.
-
-- Cada vez que muere el **dueño**, un **confiado** o alguien de su **clan** (si la opción `clan` está en sí), la zona pierde 1 punto.
-- Con **0 o menos** la zona queda **RAIDEABLE**: cualquiera puede romper y abrir, las explosiones rompen y se puede pelear dentro aunque sea zona segura. Se anuncia a todo el servidor.
-- Tras la última muerte el DTR queda **congelado 60 min**; luego recupera **1 punto cada 30 min** hasta el máximo.
-- Máximo: 2 + 1 por cada confiado, hasta 6. Puede bajar hasta -3 (tarda más en volver).
-- Las zonas del servidor no tienen DTR.
+### Comandos /f
 
 | Comando | Qué hace |
 |---|---|
-| `/zona dtr` | DTR de la zona donde estás (o de tus zonas) y cuánto falta para recuperar |
-| `/zona dtr <número\|max>` | Pone el DTR de la zona donde estás. Owner/Admin |
+| `/f claim` · `/f claim confirmar` | Marcador de claim · comprar lo marcado |
+| `/f unclaim` | Quita el claim donde estás (líder). Vuelve el 50 % al banco |
+| `/f map` | Terreno a menos de 200 bloques |
+| `/f dtr` · `/f who [clan]` | DTR · información del clan |
+| `/f sethome` · `/f home` | Casa del clan (dentro del claim, líder) · ir (10 s quieto, no desde terreno enemigo ni en combate) |
 
-Todo se ajusta en `zonas/ajustes.txt` (`dtr_activo`, `dtr_base`, `dtr_por_confiado`, `dtr_maximo`, `dtr_por_muerte`, `dtr_minimo`, `dtr_solo_pvp`, `dtr_congelado_minutos`, `dtr_recuperar_minutos`, `dtr_anunciar`). Si ya tenías el archivo, las líneas nuevas se añaden solas al final. Las zonas que ya existían empiezan con el DTR lleno.
+`/f` es lo mismo que `/clan`, así que también funcionan `/f invitar`, `/f aceptar`, `/f salir`, `/f expulsar`, `/f lider`, `/f disolver`, `/f depositar`, `/f retirar` y `/c <mensaje>`.
 
-## Casas y teletransportes (1.7.0)
+### Zonas del servidor (staff)
 
 | Comando | Qué hace |
 |---|---|
-| `/sethome [nombre]` · `/home [nombre]` · `/delhome <nombre>` · `/homes` | Casas (3 por jugador, 10 Owner/Admin) |
+| `/zona servidor <nombre>` | **Safezone** (spawn): nadie recibe daño, nadie construye |
+| `/zona warzone <nombre>` | **Warzone** marcada: PvP y daño, nadie construye |
+| `/zona opciones` · `/zona opcion <opción> <si\|no>` | Opciones de una zona del servidor (`dano`, `pvp`, `monstruos`, `explosiones`, `animales`) |
+| `/zona dtr <número\|max>` | Pone el DTR del clan del claim donde estás |
+| `/zona borrar` · `/zona todas` | Borrar cualquier zona · listar todas |
+
+Se marcan con el mismo Marcador (`/zona` te lo da). Todo se ajusta en `zonas/ajustes.txt` (`dtr_por_miembro`, `dtr_maximo`, `dtr_por_muerte`, `dtr_minimo`, `dtr_congelado_minutos`, `dtr_regen_cantidad`, `dtr_regen_minutos`, `warzone_radio`, `warzone_construir`, `separacion`, `solo_overworld`…). Si ya tenías el archivo, las líneas nuevas se añaden solas.
+
+**Zonas de antes:** pasan solas al clan de su dueño en cuanto el dueño tiene clan. Los claims de un clan disuelto se borran. Las opciones de daño, PvP, monstruos y animales ya no cuentan en los claims de jugador.
+
+## Casas y teletransportes
+
+| Comando | Qué hace |
+|---|---|
+| `/sethome [nombre]` · `/home [nombre]` · `/delhome <nombre>` · `/homes` | Casas: 3 (Usuario), 5 (VIP y Helper), 8 (MVP), 10 (staff) |
 | `/tpa <jugador>` · `/tpahere <jugador>` | Pide ir a él o que venga a ti |
 | `/tpaccept [jugador]` · `/tpdeny` · `/tpcancel` | Aceptar, rechazar o cancelar (vencen al minuto) |
 | `/tptoggle` | No recibir solicitudes |
-| `/back` | Vuelve a donde moriste o a donde estabas antes de viajar |
+| `/rtp` (o `/wild`) | Te lleva a un sitio seguro al azar del Overworld, de 500 a 5000 bloques del centro, fuera de claims. Cada 5 min |
 | `/spawn` · `/setspawn` | Ir al spawn · ponerlo (Owner/Admin) |
 
-- Cuenta atrás de 3 s: si te mueves o te pegan, se cancela. Owner y Admin viajan al instante.
+- Cuenta atrás de 3 s: si te mueves o te pegan, se cancela. El staff viaja al instante.
 - No se puede viajar 15 s después de recibir un golpe de otro jugador (nada de huir de una pelea).
-- No se pueden poner casas dentro de zonas ajenas.
+- No se pueden poner casas dentro del terreno de otro clan.
 - Ajustes en `tp/ajustes.txt`; datos en `tp/homes.txt` y `tp/spawn.txt` (con copia `.bak` y respaldos como lo demás).
 
 ## Clanes
@@ -94,7 +97,7 @@ Desde la 1.6.0 lo que se pone en `/ah` **ya no se anuncia en el chat**; solo lo 
 
 Todo vive en `horizon-mod-data/infoservidor/`:
 
-- `economia/` saldos, subastas, buzón, avisos, reloj · `zonas/zonas.txt` · `clanes/clanes.txt` · `tp/homes.txt` · `tp/spawn.txt` · `rangos.txt`.
+- `economia/` saldos, subastas, buzón, avisos, reloj · `zonas/zonas.txt` · `clanes/clanes.txt` · `zonas/dtr.txt` · `tp/homes.txt` · `tp/spawn.txt` · `tp/fhomes.txt` · `rangos.txt`.
 - Cada archivo de datos tiene una copia `.bak` idéntica. Si el principal aparece vacío, se usa la copia.
 - Si un archivo no se puede leer (por ejemplo, el mundo aún no abrió), el plugin **no lo da por cargado y nunca guarda encima**: lo reintenta. Antes de la 1.6.0 eso podía borrar los saldos.
 - Si una escritura falla, se reintenta cada 10 segundos.
@@ -104,8 +107,20 @@ Todo vive en `horizon-mod-data/infoservidor/`:
 
 ## Instalación
 
-Pon `infoservidor-1.7.0.hmod` (de Releases) en la carpeta `horizon-mods` del **servidor**. Quita la versión anterior. Hecho para Horizon Nightly 2026-12-20 (SDK `c666da0`).
+Pon `infoservidor-1.8.0.hmod` (de Releases) en la carpeta `horizon-mods` del **servidor**. Quita la versión anterior. Hecho para Horizon Nightly 2026-12-20 (SDK `c666da0`).
 
 ## Créditos
 
 Dinorap4009 y Hark. Licencia MIT.
+
+## Rangos
+
+`/rango poner <jugador> <owner|admin|mod|helper|mvp|vip|usuario>` · `/rango quitar <jugador>` · `/rango lista`.
+
+| Rango | Qué tiene |
+|---|---|
+| Owner, Admin, Mod | Staff: construyen en cualquier zona, comandos de staff, viajan al instante, 10 casas |
+| Helper | Etiqueta azul, 5 casas |
+| MVP | Etiqueta rosa, 8 casas |
+| VIP | Etiqueta verde, 5 casas |
+| Usuario | 3 casas |

@@ -168,7 +168,8 @@ pub fn guardar_si_hace_falta(host: &dyn ServerHost) {
 
 // ---------------------------------------------------------------- consultas (sin esperar)
 
-/// ¿Son del mismo clan? (para las zonas)
+/// ¿Son del mismo clan?
+#[allow(dead_code)]
 pub fn mismo_clan(a: u128, b: u128) -> bool {
     probar(|e| e.clanes.iter().any(|c| c.miembros.contains_key(&a) && c.miembros.contains_key(&b))).unwrap_or(false)
 }
@@ -176,6 +177,49 @@ pub fn mismo_clan(a: u128, b: u128) -> bool {
 /// ¿Se cancela un golpe entre estos dos por ser del mismo clan sin fuego amigo?
 pub fn sin_fuego_amigo(a: u128, b: u128) -> bool {
     probar(|e| e.clanes.iter().any(|c| !c.fuego_amigo && c.miembros.contains_key(&a) && c.miembros.contains_key(&b))).unwrap_or(false)
+}
+
+/// 1.8.0 (Factions): el clan de un jugador: (id, nombre, líder, nº de miembros).
+pub fn clan_de(uuid: u128) -> Option<(u64, String, u128, usize)> {
+    probar(|e| e.clanes.iter().find(|c| c.miembros.contains_key(&uuid)).map(|c| (c.id, c.nombre.clone(), c.lider, c.miembros.len()))).flatten()
+}
+
+/// 1.8.0: datos de un clan por id: (nombre, líder, miembros).
+pub fn por_id(id: u64) -> Option<(String, u128, Vec<u128>)> {
+    probar(|e| e.clanes.iter().find(|c| c.id == id).map(|c| (c.nombre.clone(), c.lider, c.miembros.keys().copied().collect()))).flatten()
+}
+
+/// 1.8.0: ¿existe el clan? None si los clanes aún no cargaron (o están ocupados).
+pub fn existe(id: u64) -> Option<bool> {
+    probar(|e| e.cargado.then(|| e.clanes.iter().any(|c| c.id == id))).flatten()
+}
+
+/// 1.8.0: ¿es este jugador miembro del clan `id`?
+pub fn es_de(id: u64, uuid: u128) -> bool {
+    probar(|e| e.clanes.iter().any(|c| c.id == id && c.miembros.contains_key(&uuid))).unwrap_or(false)
+}
+
+/// 1.8.0: cobra del banco del clan (para los claims). False si no alcanza.
+pub fn cobrar_banco(host: &dyn ServerHost, id: u64, c: i64) -> bool {
+    let ok = con(|e| match e.clanes.iter_mut().find(|x| x.id == id) {
+        Some(x) if x.banco >= c => {
+            x.banco -= c;
+            true
+        }
+        _ => false,
+    });
+    if ok {
+        guardar(host);
+    }
+    ok
+}
+
+/// 1.8.0: devuelve dinero al banco del clan (al quitar un claim).
+pub fn dar_banco(host: &dyn ServerHost, id: u64, c: i64) {
+    let ok = con(|e| e.clanes.iter_mut().find(|x| x.id == id).map(|x| x.banco = x.banco.saturating_add(c)).is_some());
+    if ok {
+        guardar(host);
+    }
 }
 
 /// La etiqueta y su color, para el chat y el scoreboard.
@@ -265,7 +309,11 @@ pub fn comandos(lista: &mut Vec<Command>) {
         "clan color <color:word>",
         "clan chat <mensaje:text>",
     ] {
-        lista.push(Command::new(u).alias("clanes"));
+        lista.push(Command::new(u).alias("clanes").alias("f"));
+    }
+    // 1.8.0 (Factions): terreno, DTR y casa del clan.
+    for u in ["clan claim", "clan claim confirmar", "clan unclaim", "clan map", "clan dtr", "clan sethome", "clan home", "clan who", "clan who <nombre:word>"] {
+        lista.push(Command::new(u).alias("clanes").alias("f"));
     }
     lista.push(Command::new("c <mensaje:text>"));
 }
@@ -315,10 +363,22 @@ fn chat_clan(host: &mut dyn ServerHost, uuid: u128, nombre: &str, mensaje: &str)
 
 pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvocation, es_admin: bool) -> bool {
     let raiz = cmd.literals.first().map(|s| s.trim_start_matches('/').to_lowercase()).unwrap_or_default();
-    if raiz != "clan" && raiz != "clanes" && raiz != "c" {
+    if raiz != "clan" && raiz != "clanes" && raiz != "c" && raiz != "f" {
         return false;
     }
     cargar(&*host);
+    // 1.8.0 (Factions): /f claim, unclaim, map y dtr van a las zonas; sethome y home a tp.
+    match cmd.literals.get(1).map(String::as_str) {
+        Some("claim" | "unclaim" | "map" | "dtr") => {
+            crate::zonas::comando_f(host, src, cmd, es_admin);
+            return true;
+        }
+        Some("sethome" | "home") => {
+            crate::tp::comando_f(host, src, cmd, es_admin);
+            return true;
+        }
+        _ => {}
+    }
     let CommandSource::Player { player: p, .. } = src else { return true };
     let p = *p;
     let uuid = p.uuid();
@@ -339,7 +399,7 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
             decir(
                 host,
                 uuid,
-                t("/clan crear <nombre> <etiqueta> · invitar · aceptar · salir · info · lista · depositar · retirar · fuegoamigo · color · /c <mensaje>", "gray"),
+                t("/f crear <nombre> <etiqueta> · invitar · aceptar · salir · who · lista · depositar · retirar · claim · unclaim · map · dtr · sethome · home · /c <mensaje>", "gray"),
             );
         }
         Some("crear") => {
@@ -526,7 +586,7 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
             let miembros: Vec<u128> = c.miembros.keys().copied().collect();
             a_todo_el_clan(host, &miembros, t(&format!("El clan «{}» se disolvió. El banco ({}) fue al líder.", c.nombre, economia::fmt(c.banco)), "yellow"));
         }
-        Some("info") => {
+        Some("info" | "who") => {
             let buscado = arg(cmd, "nombre");
             let c = match &buscado {
                 Some(n) => con(|e| e.clanes.iter().find(|c| c.nombre.eq_ignore_ascii_case(n) || c.tag.eq_ignore_ascii_case(n)).cloned()),
@@ -541,7 +601,8 @@ pub fn comando(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandInvo
             let l = t(&format!("«{}» ", c.nombre), "white")
                 .append(t(&format!("[{}]", c.tag), &c.color))
                 .append(t(&format!("\nLíder: {lider}\nMiembros ({}): {}", c.miembros.len(), if otros.is_empty() { "—".into() } else { otros.join(", ") }), "gray"))
-                .append(t(&format!("\nBanco: {}  ·  Fuego amigo: {}", economia::fmt(c.banco), if c.fuego_amigo { "sí" } else { "no" }), "gray"));
+                .append(t(&format!("\nBanco: {}  ·  Fuego amigo: {}", economia::fmt(c.banco), if c.fuego_amigo { "sí" } else { "no" }), "gray"))
+                .append(crate::zonas::resumen_clan(c.id, c.miembros.len()));
             decir(host, uuid, l);
         }
         Some("lista") => {

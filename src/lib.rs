@@ -1,4 +1,7 @@
-//! Info del Servidor 1.7.0
+//! Info del Servidor 1.8.0
+//! - 1.8.0: modo Factions estilo HCF: claims del clan con el Marcador (azada) pagados del banco,
+//!   DTR del clan, Safezone/Warzone, sin protecciones de daño en los claims; /rtp, /f home;
+//!   sin /back; rangos Mod, Helper, MVP y VIP.
 //! - 1.7.0: /home, /sethome, /tpa, /tpahere, /back, /spawn (tp.rs) y DTR en las zonas: cada
 //!   muerte de los miembros resta puntos; con 0 la zona queda raideable y se recupera sola.
 //! - 1.6.0: zonas con opciones (sin daño, sin PvP, sin monstruos…), zonas del servidor,
@@ -53,9 +56,10 @@ chat=true
 ";
 
 const RANGOS_INICIAL: &str = "\
-# Rangos del servidor: Nombre=rango   (owner, admin o usuario)
+# Rangos del servidor: Nombre=rango   (owner, admin, mod, helper, mvp, vip o usuario)
+# Owner, Admin y Mod son staff (construyen en cualquier zona). VIP, MVP y Helper tienen casas extra.
 # Quien no esté aquí es usuario. También se cambian en el juego con:
-#   /rango poner <jugador> <owner|admin|usuario>
+#   /rango poner <jugador> <rango>
 #   /rango quitar <jugador>
 #   /rango lista
 DINORAP4009=owner
@@ -67,16 +71,24 @@ DINORAP4009=owner
 enum Rango {
     Owner,
     Admin,
+    Mod,
+    Helper,
+    Mvp,
+    Vip,
     Usuario,
 }
 
 impl Rango {
-    const TODOS: [Rango; 3] = [Rango::Owner, Rango::Admin, Rango::Usuario];
+    const TODOS: [Rango; 7] = [Rango::Owner, Rango::Admin, Rango::Mod, Rango::Helper, Rango::Mvp, Rango::Vip, Rango::Usuario];
 
     fn leer(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
             "owner" | "dueño" | "dueno" => Some(Rango::Owner),
             "admin" | "administrador" => Some(Rango::Admin),
+            "mod" | "moderador" => Some(Rango::Mod),
+            "helper" | "ayudante" => Some(Rango::Helper),
+            "mvp" => Some(Rango::Mvp),
+            "vip" => Some(Rango::Vip),
             "usuario" | "user" | "miembro" => Some(Rango::Usuario),
             _ => None,
         }
@@ -85,6 +97,10 @@ impl Rango {
         match self {
             Rango::Owner => "owner",
             Rango::Admin => "admin",
+            Rango::Mod => "mod",
+            Rango::Helper => "helper",
+            Rango::Mvp => "mvp",
+            Rango::Vip => "vip",
             Rango::Usuario => "usuario",
         }
     }
@@ -92,6 +108,10 @@ impl Rango {
         match self {
             Rango::Owner => "OWNER",
             Rango::Admin => "ADMIN",
+            Rango::Mod => "MOD",
+            Rango::Helper => "HELPER",
+            Rango::Mvp => "MVP",
+            Rango::Vip => "VIP",
             Rango::Usuario => "USUARIO",
         }
     }
@@ -100,14 +120,22 @@ impl Rango {
         match self {
             Rango::Owner => "dark_red",
             Rango::Admin => "gold",
+            Rango::Mod => "dark_aqua",
+            Rango::Helper => "blue",
+            Rango::Mvp => "light_purple",
+            Rango::Vip => "green",
             Rango::Usuario => "gray",
         }
     }
-    /// Color del nombre (ChatFormatting: 12 rojo, 14 amarillo, 15 blanco).
+    /// Color del nombre (número de ChatFormatting y nombre).
     fn color_nombre(self) -> (i32, &'static str) {
         match self {
             Rango::Owner => (12, "red"),
             Rango::Admin => (14, "yellow"),
+            Rango::Mod => (11, "aqua"),
+            Rango::Helper => (9, "blue"),
+            Rango::Mvp => (13, "light_purple"),
+            Rango::Vip => (10, "green"),
             Rango::Usuario => (15, "white"),
         }
     }
@@ -116,7 +144,23 @@ impl Rango {
         match self {
             Rango::Owner => "0infoserv_owner",
             Rango::Admin => "1infoserv_admin",
-            Rango::Usuario => "2infoserv_usuario",
+            Rango::Mod => "2infoserv_mod",
+            Rango::Helper => "3infoserv_helper",
+            Rango::Mvp => "4infoserv_mvp",
+            Rango::Vip => "5infoserv_vip",
+            Rango::Usuario => "6infoserv_usuario",
+        }
+    }
+    /// 1.8.0: Owner, Admin y Mod: construyen en cualquier zona y usan los comandos de staff.
+    fn staff(self) -> bool {
+        matches!(self, Rango::Owner | Rango::Admin | Rango::Mod)
+    }
+    /// 1.8.0: casas extra (/sethome) según el rango.
+    fn casas_extra(self) -> usize {
+        match self {
+            Rango::Mvp => 5,
+            Rango::Vip | Rango::Helper => 2,
+            _ => 0,
         }
     }
     /// "[OWNER] " con su color y negrita.
@@ -149,7 +193,7 @@ fn leer_rangos(texto: &str) -> BTreeMap<String, (String, Rango)> {
 
 fn escribir_rangos(m: &BTreeMap<String, (String, Rango)>) -> String {
     let mut s = String::from(
-        "# Rangos del servidor: Nombre=rango   (owner, admin o usuario)\n\
+        "# Rangos del servidor: Nombre=rango   (owner, admin, mod, helper, mvp, vip o usuario)\n\
          # Quien no esté aquí es usuario. También: /rango poner, /rango quitar, /rango lista\n",
     );
     let mut v: Vec<_> = m.values().collect();
@@ -293,7 +337,7 @@ pub(crate) fn escribir_archivo(host: &dyn ServerHost, nombre: &str, texto: &str)
 /// 1.6.0: copias de seguridad rotativas: cada 15 minutos (y al apagar) se copian todos los
 /// archivos de datos a respaldos/1..4/ (la última hora). Para recuperar algo, copia el
 /// archivo de ahí a su carpeta con el servidor apagado.
-const DATOS: [&str; 9] = [
+const DATOS: [&str; 11] = [
     "economia/saldos.txt",
     "economia/subasta.txt",
     "economia/buzon.txt",
@@ -303,6 +347,8 @@ const DATOS: [&str; 9] = [
     "rangos.txt",
     "tp/homes.txt",
     "tp/spawn.txt",
+    "tp/fhomes.txt",
+    "zonas/dtr.txt",
 ];
 static RESPALDO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -693,7 +739,7 @@ fn comando_rango(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandIn
     match sub {
         "lista" => {
             let mut t = Text::literal("").append(negrita(color("Rangos del servidor", "gold")));
-            for r in [Rango::Owner, Rango::Admin] {
+            for r in Rango::TODOS.into_iter().filter(|r| *r != Rango::Usuario) {
                 let mut nombres: Vec<&str> =
                     mapa.values().filter(|(_, x)| *x == r).map(|(n, _)| n.as_str()).collect();
                 nombres.sort_by_key(|n| n.to_lowercase());
@@ -718,7 +764,7 @@ fn comando_rango(host: &mut dyn ServerHost, src: &CommandSource, cmd: &CommandIn
                 match texto_arg(cmd, "rango").and_then(|r| Rango::leer(&r)) {
                     Some(r) => r,
                     None => {
-                        responder(host, color("Rango no válido. Usa owner, admin o usuario.", "red"));
+                        responder(host, color("Rango no válido. Usa owner, admin, mod, helper, mvp, vip o usuario.", "red"));
                         return;
                     }
                 }
@@ -768,7 +814,7 @@ impl Hooks for InfoServidor {
             economia::segundo(host);
             let admins: BTreeSet<String> = rangos(&*host)
                 .into_iter()
-                .filter(|(_, (_, r))| *r != Rango::Usuario)
+                .filter(|(_, (_, r))| r.staff())
                 .map(|(k, _)| k)
                 .collect();
             zonas::segundo(host, admins);
@@ -870,18 +916,17 @@ impl Hooks for InfoServidor {
             _ => Rango::Usuario,
         };
         let es_owner = rango == Rango::Owner;
-        let es_op = matches!(event.source, CommandSource::Console { .. })
-            || matches!(event.source.permission(), PermissionLevel::Admins | PermissionLevel::Owners);
-        if zonas::comando(host, event.source, event.command, rango != Rango::Usuario || es_op) {
+        let staff = rango.staff() || matches!(event.source, CommandSource::Console { .. }) || matches!(event.source.permission(), PermissionLevel::Admins | PermissionLevel::Owners);
+        if zonas::comando(host, event.source, event.command, staff) {
             return Flow::Cancel;
         }
         if economia::comando(host, event.source, event.command, es_owner) {
             return Flow::Cancel;
         }
-        if clanes::comando(host, event.source, event.command, rango != Rango::Usuario || es_op) {
+        if clanes::comando(host, event.source, event.command, staff) {
             return Flow::Cancel;
         }
-        if tp::comando(host, event.source, event.command, rango != Rango::Usuario || es_op) {
+        if tp::comando(host, event.source, event.command, staff, rango.casas_extra()) {
             return Flow::Cancel;
         }
         Flow::Continue
