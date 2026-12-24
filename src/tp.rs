@@ -108,6 +108,8 @@ struct Estado {
     fhomes: BTreeMap<u64, Lugar>,
     /// 1.8.0: último /rtp de cada jugador (segundo).
     ultimo_rtp: BTreeMap<u128, u64>,
+    /// 1.8.1: tickets de chunk de /rtp por soltar (ticket, segundo).
+    soltar: Vec<(ChunkRequestTicket, u64)>,
     sin_tpa: std::collections::BTreeSet<u128>,
     /// Golpes recibidos durante una cuenta atrás (ids de entidad).
     golpeados: std::collections::BTreeSet<i32>,
@@ -317,6 +319,8 @@ pub fn segundo(host: &mut dyn ServerHost) {
     for (para, de) in vencidas {
         decir(host, para, t(&format!("La solicitud de {de} venció."), "gray"));
     }
+    avanzar_rtp(host);
+    soltar_tickets(host);
     // Cuentas atrás.
     let uuids: Vec<u128> = con(|e| e.viajes.keys().copied().collect());
     for u in uuids {
@@ -615,12 +619,35 @@ fn azar(semilla: &mut u64) -> u64 {
     x
 }
 
+static CONTROLADOR: std::sync::OnceLock<TicketController> = std::sync::OnceLock::new();
+
+pub fn registrar(r: &mut dyn Registrar) {
+    let c = r.register_ticket_controller("rtp", false);
+    let _ = CONTROLADOR.set(c);
+}
+
+/// 1.8.1: un /rtp esperando que cargue su chunk (sin bloquear el tick).
+struct Rtp {
+    ticket: Option<ChunkRequestTicket>,
+    x: i32,
+    z: i32,
+    intentos: u32,
+    espera: u32,
+    semilla: u64,
+}
+
+static RTPS: Mutex<BTreeMap<u128, Rtp>> = Mutex::new(BTreeMap::new());
+
 fn rtp(host: &mut dyn ServerHost, p: PlayerRef, es_admin: bool) {
     let uuid = p.uuid();
     let a = ajustes(&*host);
     let dim = p.dimension(&*host).map(|d| d.to_string()).unwrap_or_default();
     if dim != "minecraft:overworld" {
         decir(host, uuid, t("/rtp solo funciona en el Overworld.", "red"));
+        return;
+    }
+    if RTPS.lock().map(|m| m.contains_key(&uuid)).unwrap_or(false) {
+        decir(host, uuid, t("Ya estoy buscando un sitio para ti.", "yellow"));
         return;
     }
     let seg = con(|e| e.segundos);
@@ -636,36 +663,138 @@ fn rtp(host: &mut dyn ServerHost, p: PlayerRef, es_admin: bool) {
             return;
         }
     }
-    let Some(nivel) = p.level(&*host) else { return };
-    let nombre = p.name(&*host).unwrap_or_default();
-    let (min, max) = (a.rtp_min.min(a.rtp_max - 1).max(0), a.rtp_max);
-    let mut semilla = (crate::TICK.load(std::sync::atomic::Ordering::Relaxed) ^ (uuid as u64) ^ ((uuid >> 64) as u64)) | 1;
-    for _ in 0..10 {
-        let mut coord = || {
-            let r = min + (azar(&mut semilla) % (max - min).max(1) as u64) as i32;
-            if azar(&mut semilla) % 2 == 0 { r } else { -r }
-        };
-        let (x, z) = (coord(), coord());
-        if !matches!(crate::zonas::lugar(uuid, &nombre, &dim, x, z), crate::zonas::Lugar::Libre) {
-            continue;
-        }
-        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
-        if !nivel.load_chunk(host, [cx, cz]) {
-            continue;
-        }
-        let Some(alturas) = nivel.chunk_ref(&*host, [cx, cz]).and_then(|c| c.heightmap(&*host, Heightmap::MotionBlocking)) else { continue };
-        let i = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
-        let Some(y) = alturas.get(i).map(|h| *h as i32) else { continue };
-        let suelo = nivel.block(&*host, [x, y - 1, z]).map(|b| b.id(&*host)).unwrap_or_default();
-        if y <= 62 || suelo.contains("water") || suelo.contains("lava") || suelo.contains("magma") || suelo.contains("cactus") || suelo.contains("fire") {
-            continue;
-        }
-        con(|e| e.ultimo_rtp.insert(uuid, seg));
-        let destino = Lugar { dim: dim.clone(), pos: [x as f64 + 0.5, y as f64, z as f64 + 0.5], rot: p.entity().rotation(&*host).unwrap_or([0.0, 0.0]) };
-        viajar_con(host, p, destino, &format!("({x}, {y}, {z})"), es_admin, a.espera);
+    if CONTROLADOR.get().is_none() {
+        decir(host, uuid, t("/rtp no está disponible en este servidor.", "red"));
         return;
     }
-    decir(host, uuid, t("No encontré un sitio seguro; prueba otra vez.", "red"));
+    let semilla = (crate::TICK.load(std::sync::atomic::Ordering::Relaxed) ^ (uuid as u64) ^ ((uuid >> 64) as u64)) | 1;
+    if let Ok(mut m) = RTPS.lock() {
+        m.insert(uuid, Rtp { ticket: None, x: 0, z: 0, intentos: 0, espera: 0, semilla });
+    }
+    con(|e| e.ultimo_rtp.insert(uuid, seg));
+    decir(host, uuid, t("Buscando un sitio seguro…", "yellow"));
+}
+
+/// Elige coordenadas libres (fuera de claims y Warzone).
+fn elegir(host: &dyn ServerHost, uuid: u128, r: &mut Rtp, a: &Ajustes) -> Option<(i32, i32)> {
+    let nombre = host.player(uuid).and_then(|p| p.name(host)).unwrap_or_default();
+    let (min, max) = (a.rtp_min.min(a.rtp_max - 1).max(0), a.rtp_max);
+    for _ in 0..20 {
+        let mut coord = || {
+            let v = min + (azar(&mut r.semilla) % (max - min).max(1) as u64) as i32;
+            if azar(&mut r.semilla) % 2 == 0 { v } else { -v }
+        };
+        let (x, z) = (coord(), coord());
+        if matches!(crate::zonas::lugar(uuid, &nombre, "minecraft:overworld", x, z), crate::zonas::Lugar::Libre) {
+            return Some((x, z));
+        }
+    }
+    None
+}
+
+/// Cada segundo: avanza los /rtp pendientes. Un paso pequeño por jugador.
+fn avanzar_rtp(host: &mut dyn ServerHost) {
+    let uuids: Vec<u128> = RTPS.lock().map(|m| m.keys().copied().collect()).unwrap_or_default();
+    if uuids.is_empty() {
+        return;
+    }
+    let a = ajustes(&*host);
+    let Some(ctl) = CONTROLADOR.get().copied() else { return };
+    for uuid in uuids {
+        let Some(mut r) = RTPS.lock().ok().and_then(|mut m| m.remove(&uuid)) else { continue };
+        let Some(p) = host.player(uuid) else {
+            if let Some(tk) = r.ticket {
+                tk.release(host);
+            }
+            continue;
+        };
+        let Some(nivel) = p.level(&*host) else { continue };
+        let mut fin: Option<Result<Lugar, &str>> = None;
+        match r.ticket {
+            None => match elegir(&*host, uuid, &mut r, &a) {
+                Some((x, z)) => {
+                    r.x = x;
+                    r.z = z;
+                    r.espera = 0;
+                    r.ticket = nivel.request_chunk(host, [x.div_euclid(16), z.div_euclid(16)], ctl, true);
+                    if r.ticket.is_none() {
+                        fin = Some(Err("el servidor no pudo cargar el terreno"));
+                    }
+                }
+                None => fin = Some(Err("no encontré terreno libre")),
+            },
+            Some(tk) => match tk.state(&*host) {
+                Some(ChunkTicketState::Pending) => {
+                    r.espera += 1;
+                    if r.espera > 30 {
+                        tk.release(host);
+                        fin = Some(Err("el terreno tardó demasiado en cargar"));
+                    }
+                }
+                Some(ChunkTicketState::Ready) => {
+                    let (x, z) = (r.x, r.z);
+                    let alturas = nivel.chunk_ref(&*host, [x.div_euclid(16), z.div_euclid(16)]).and_then(|c| c.heightmap(&*host, Heightmap::MotionBlocking));
+                    let i = (x.rem_euclid(16) + z.rem_euclid(16) * 16) as usize;
+                    let y = alturas.and_then(|h| h.get(i).map(|v| *v as i32));
+                    let suelo = y.and_then(|y| nivel.block(&*host, [x, y - 1, z])).map(|b| b.id(&*host)).unwrap_or_default();
+                    let malo = ["water", "lava", "magma", "cactus", "fire", "powder_snow", "ice"].iter().any(|m| suelo.contains(m));
+                    match y {
+                        Some(y) if y > 62 && !malo => {
+                            let rot = p.entity().rotation(&*host).unwrap_or([0.0, 0.0]);
+                            fin = Some(Ok(Lugar { dim: "minecraft:overworld".into(), pos: [x as f64 + 0.5, y as f64, z as f64 + 0.5], rot }));
+                            // El ticket se suelta unos segundos después, cuando el jugador ya está allí.
+                            con(|e| e.soltar.push((tk, e.segundos + 10)));
+                        }
+                        _ => {
+                            tk.release(host);
+                            r.ticket = None;
+                            r.intentos += 1;
+                            if r.intentos >= 6 {
+                                fin = Some(Err("no encontré un sitio seguro"));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    tk.release(host);
+                    r.ticket = None;
+                    r.intentos += 1;
+                    if r.intentos >= 6 {
+                        fin = Some(Err("no encontré un sitio seguro"));
+                    }
+                }
+            },
+        }
+        match fin {
+            Some(Ok(destino)) => {
+                let que = format!("({:.0}, {:.0}, {:.0})", destino.pos[0], destino.pos[1], destino.pos[2]);
+                let admin = false;
+                viajar_con(host, p, destino, &que, admin, a.espera);
+            }
+            Some(Err(por)) => {
+                con(|e| e.ultimo_rtp.remove(&uuid));
+                decir(host, uuid, t(&format!("/rtp falló: {por}. Prueba otra vez."), "red"));
+            }
+            None => {
+                if let Ok(mut m) = RTPS.lock() {
+                    m.insert(uuid, r);
+                }
+            }
+        }
+    }
+}
+
+/// Suelta los tickets de /rtp que ya no hacen falta.
+fn soltar_tickets(host: &mut dyn ServerHost) {
+    let seg = con(|e| e.segundos);
+    let listos: Vec<ChunkRequestTicket> = con(|e| {
+        let (l, q): (Vec<_>, Vec<_>) = e.soltar.drain(..).partition(|(_, s)| *s <= seg);
+        e.soltar = q;
+        l.into_iter().map(|(t, _)| t).collect()
+    });
+    for tk in listos {
+        tk.release(host);
+    }
 }
 
 fn tiempo(s: u64) -> String {

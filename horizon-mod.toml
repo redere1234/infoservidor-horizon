@@ -1,6 +1,6 @@
 id = "infoservidor"
 name = "Info del Servidor"
-version = "1.8.0"
+version = "1.8.1"
 description = "Plugin de servidor: scoreboard, Tab, rangos, economía con /tienda y /ah, modo Factions estilo HCF (claims del clan con azada, DTR y raids, Safezone y Warzone), 7 rangos, /home, /tpa, /rtp y /spawn. Todo se guarda con copias de seguridad. Los jugadores no necesitan instalar nada."
 authors = ["Dinorap4009", "Hark"]
 license = "MIT"

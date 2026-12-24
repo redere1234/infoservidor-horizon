@@ -1,4 +1,8 @@
-//! Info del Servidor 1.8.0
+//! Info del Servidor 1.8.1
+//! - 1.8.1: arregla "epoch deadline: the call ran past its budget": cada 10 s se reescribían
+//!   todos los saldos y subastas aunque no cambiaran; ahora solo lo que cambió, el trabajo de
+//!   cada segundo va repartido en ticks distintos, las copias de seguridad van de un archivo
+//!   por tick y /rtp carga el terreno con un ticket sin bloquear el servidor.
 //! - 1.8.0: modo Factions estilo HCF: claims del clan con el Marcador (azada) pagados del banco,
 //!   DTR del clan, Safezone/Warzone, sin protecciones de daño en los claims; /rtp, /f home;
 //!   sin /back; rangos Mod, Helper, MVP y VIP.
@@ -355,18 +359,35 @@ static RESPALDO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub(crate) fn respaldar(host: &dyn ServerHost) {
     let n = RESPALDO.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 4 + 1;
     for nombre in DATOS {
-        let Ok(p) = ConfigPath::new(nombre) else { continue };
-        if let Ok(b) = host.data_files().read(&p) {
-            if let Ok(dest) = ConfigPath::new(&format!("respaldos/{n}/{}", nombre.replace('/', "_"))) {
-                let _ = host.data_files().write(&dest, &b);
-            }
+        respaldar_uno(host, n, nombre);
+    }
+}
+
+fn respaldar_uno(host: &dyn ServerHost, n: u64, nombre: &str) {
+    let Ok(p) = ConfigPath::new(nombre) else { return };
+    if let Ok(b) = host.data_files().read(&p) {
+        if let Ok(dest) = ConfigPath::new(&format!("respaldos/{n}/{}", nombre.replace('/', "_"))) {
+            let _ = host.data_files().write(&dest, &b);
         }
     }
 }
 
-/// Guarda todo lo pendiente (al apagar, al guardar el mundo y cada pocos segundos).
+/// 1.8.1: copia de seguridad repartida: un archivo por tick, para no pasar del límite.
+static RESPALDO_PASO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Guarda todo (al apagar el servidor).
 pub(crate) fn guardar_todo(host: &dyn ServerHost) {
     economia::guardar_todo(host);
+    zonas::guardar_si_hace_falta(host);
+    clanes::guardar_si_hace_falta(host);
+    tp::guardar_si_hace_falta(host);
+}
+
+/// 1.8.1: guarda solo lo que cambió (cada 10 s y al guardar el mundo). Antes se reescribían
+/// todos los saldos y subastas cada 10 s aunque nada cambiara, y con el tiempo eso pasaba
+/// del límite de 100 ms que Horizon da a cada hook.
+pub(crate) fn guardar_pendiente(host: &dyn ServerHost) {
+    economia::guardar_si_hace_falta(host);
     zonas::guardar_si_hace_falta(host);
     clanes::guardar_si_hace_falta(host);
     tp::guardar_si_hace_falta(host);
@@ -632,7 +653,7 @@ fn refrescar(host: &mut dyn ServerHost) {
             // Cada jugador relee sus estadísticas en un tick distinto, para repartir el trabajo.
             let desfase = (p.uuid() % 200) as u64;
             let (kills, muertes, jugado) = match guardadas {
-                Some((t, v)) if ahora.saturating_sub(t) < 200 => v,
+                Some((t, v)) if ahora.saturating_sub(t) < 600 => v,
                 _ => {
                     let stats = p.statistics(&*host).unwrap_or_default();
                     let v = (
@@ -809,26 +830,40 @@ impl Hooks for InfoServidor {
         }) else {
             return;
         };
-        if toca {
-            refrescar(host);
-            economia::segundo(host);
-            let admins: BTreeSet<String> = rangos(&*host)
-                .into_iter()
-                .filter(|(_, (_, r))| r.staff())
-                .map(|(k, _)| k)
-                .collect();
-            zonas::segundo(host, admins);
-            clanes::segundo(&*host);
-            tp::segundo(host);
+        let _ = toca;
+        // 1.8.1: el trabajo de cada segundo se reparte en ticks distintos (antes todo caía en
+        // el mismo tick y, con muchos jugadores y datos, pasaba de los 100 ms).
+        let fase = con_estado(|e| e.ticks % CADA).unwrap_or(1);
+        match fase {
+            0 => refrescar(host),
+            4 => economia::segundo(host),
+            8 => {
+                let admins: BTreeSet<String> = rangos(&*host)
+                    .into_iter()
+                    .filter(|(_, (_, r))| r.staff())
+                    .map(|(k, _)| k)
+                    .collect();
+                zonas::segundo(host, admins);
+            }
+            12 => clanes::segundo(&*host),
+            16 => tp::segundo(host),
+            _ => {}
         }
-        // Guarda cada 10 segundos lo que cambió (y reintenta lo que no se pudo guardar).
-        if con_estado(|e| e.ticks % 200 == 0).unwrap_or(false) {
-            guardar_todo(&*host);
+        // Guarda cada 10 segundos solo lo que cambió (y reintenta lo que no se pudo guardar).
+        if con_estado(|e| e.ticks % 200 == 10).unwrap_or(false) {
+            guardar_pendiente(&*host);
         }
-        // 1.6.0: copias de seguridad cada 15 minutos.
-        if con_estado(|e| e.ticks % 18_000 == 0).unwrap_or(false) {
-            guardar_todo(&*host);
-            respaldar(&*host);
+        // Copias de seguridad cada 15 minutos, un archivo por tick.
+        use std::sync::atomic::Ordering::Relaxed;
+        if con_estado(|e| e.ticks % 18_000 == 2).unwrap_or(false) {
+            RESPALDO.fetch_add(1, Relaxed);
+            RESPALDO_PASO.store(0, Relaxed);
+        }
+        let paso = RESPALDO_PASO.load(Relaxed);
+        if paso < DATOS.len() {
+            let n = (RESPALDO.load(Relaxed).wrapping_sub(1)) % 4 + 1;
+            respaldar_uno(&*host, n, DATOS[paso]);
+            RESPALDO_PASO.store(paso + 1, Relaxed);
         }
     }
 
@@ -1016,7 +1051,12 @@ impl Hooks for InfoServidor {
 
     // 1.6.0: cada vez que el juego guarda el mundo (autoguardado, /save-all), también esto.
     fn level_save(&self, host: &mut dyn ServerHost, _event: &mut LevelSaveEvent<'_>) {
-        guardar_todo(&*host);
+        guardar_pendiente(&*host);
+    }
+
+    // 1.8.1: controlador de tickets para cargar chunks de /rtp sin bloquear el servidor.
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        tp::registrar(r);
     }
 
     // 1.7.0: al morir, las zonas del jugador pierden DTR y /back recuerda el lugar.

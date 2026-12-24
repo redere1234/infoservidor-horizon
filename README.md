@@ -107,7 +107,7 @@ Todo vive en `horizon-mod-data/infoservidor/`:
 
 ## Instalación
 
-Pon `infoservidor-1.8.0.hmod` (de Releases) en la carpeta `horizon-mods` del **servidor**. Quita la versión anterior. Hecho para Horizon Nightly 2026-12-20 (SDK `c666da0`).
+Pon `infoservidor-1.8.1.hmod` (de Releases) en la carpeta `horizon-mods` del **servidor**. Quita la versión anterior. Hecho para Horizon Nightly 2026-12-20 (SDK `c666da0`).
 
 ## Créditos
 
