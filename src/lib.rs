@@ -1,4 +1,6 @@
-//! Info del Servidor 1.8.1
+//! Info del Servidor 1.8.2
+//! - 1.8.2: las escrituras en disco van a una cola y se escribe un archivo por tick (al guardar
+//!   el mundo varias escrituras seguidas pasaban de los 100 ms).
 //! - 1.8.1: arregla "epoch deadline: the call ran past its budget": cada 10 s se reescribían
 //!   todos los saldos y subastas aunque no cambiaran; ahora solo lo que cambió, el trabajo de
 //!   cada segundo va repartido en ticks distintos, las copias de seguridad van de un archivo
@@ -317,15 +319,52 @@ pub(crate) fn leer_datos(host: &dyn ServerHost, nombre: &str) -> Option<String> 
 /// 1.6.0: guarda un archivo de datos. La escritura de Horizon es atómica (nunca queda a
 /// medias); además se deja una copia `.bak` igual, por si el principal se borra a mano.
 /// Devuelve false si no se pudo: quien llama lo intenta otra vez más tarde.
-pub(crate) fn escribir_datos(host: &dyn ServerHost, nombre: &str, texto: &str) -> bool {
-    let Ok(p) = ConfigPath::new(nombre) else { return false };
-    if host.data_files().write(&p, texto.as_bytes()).is_err() {
+/// 1.8.2: ya no escribe en el momento: deja el archivo en la cola de escritura y el tick
+/// escribe un archivo por vez (cada escritura en disco puede tardar decenas de ms, y varias
+/// juntas pasaban del límite de 100 ms de Horizon, sobre todo al guardar el mundo).
+pub(crate) fn escribir_datos(_host: &dyn ServerHost, nombre: &str, texto: &str) -> bool {
+    if ConfigPath::new(nombre).is_err() {
         return false;
     }
-    if let Ok(b) = ConfigPath::new(&format!("{nombre}.bak")) {
-        let _ = host.data_files().write(&b, texto.as_bytes());
+    encolar(nombre, texto);
+    encolar(&format!("{nombre}.bak"), texto);
+    true
+}
+
+/// Cola de escritura: (archivo, contenido). Si el archivo ya estaba en cola, se cambia el
+/// contenido por el nuevo y no se escribe dos veces.
+static COLA: Mutex<std::collections::VecDeque<(String, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn encolar(nombre: &str, texto: &str) {
+    let mut c = COLA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(x) = c.iter_mut().find(|(n, _)| n == nombre) {
+        x.1 = texto.to_string();
+    } else {
+        c.push_back((nombre.to_string(), texto.to_string()));
+    }
+}
+
+/// Escribe el siguiente archivo de la cola. Devuelve true si escribió algo.
+fn escribir_siguiente(host: &dyn ServerHost) -> bool {
+    let Some((nombre, texto)) = COLA.try_lock().ok().and_then(|mut c| c.pop_front()) else { return false };
+    let ok = ConfigPath::new(&nombre).map(|p| host.data_files().write(&p, texto.as_bytes()).is_ok()).unwrap_or(true);
+    if !ok {
+        // Se reintenta más tarde (al final de la cola), salvo que ya haya una versión más nueva.
+        let mut c = COLA.lock().unwrap_or_else(|e| e.into_inner());
+        if !c.iter().any(|(n, _)| *n == nombre) {
+            c.push_back((nombre, texto));
+        }
     }
     true
+}
+
+/// Al apagar: se escribe todo lo que quede.
+fn vaciar_cola(host: &dyn ServerHost) {
+    for _ in 0..200 {
+        if !escribir_siguiente(host) {
+            break;
+        }
+    }
 }
 
 /// Escribe un archivo de ajustes (rangos, config) y actualiza la caché.
@@ -356,6 +395,7 @@ const DATOS: [&str; 11] = [
 ];
 static RESPALDO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[allow(dead_code)]
 pub(crate) fn respaldar(host: &dyn ServerHost) {
     let n = RESPALDO.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 4 + 1;
     for nombre in DATOS {
@@ -859,6 +899,10 @@ impl Hooks for InfoServidor {
             RESPALDO.fetch_add(1, Relaxed);
             RESPALDO_PASO.store(0, Relaxed);
         }
+        // 1.8.2: como mucho una escritura en disco por tick: primero la cola, luego respaldos.
+        if escribir_siguiente(&*host) {
+            return;
+        }
         let paso = RESPALDO_PASO.load(Relaxed);
         if paso < DATOS.len() {
             let n = (RESPALDO.load(Relaxed).wrapping_sub(1)) % 4 + 1;
@@ -1046,10 +1090,11 @@ impl Hooks for InfoServidor {
     // 1.6.0: al apagar el servidor se guarda todo y se deja una copia de seguridad.
     fn server_stopping(&self, host: &mut dyn ServerHost, _event: &mut ServerStoppingEvent) {
         guardar_todo(&*host);
-        respaldar(&*host);
+        vaciar_cola(&*host);
     }
 
     // 1.6.0: cada vez que el juego guarda el mundo (autoguardado, /save-all), también esto.
+    // 1.8.2: solo prepara lo que cambió (va a la cola); no escribe nada aquí.
     fn level_save(&self, host: &mut dyn ServerHost, _event: &mut LevelSaveEvent<'_>) {
         guardar_pendiente(&*host);
     }

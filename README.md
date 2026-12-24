@@ -100,14 +100,14 @@ Todo vive en `horizon-mod-data/infoservidor/`:
 - `economia/` saldos, subastas, buzón, avisos, reloj · `zonas/zonas.txt` · `clanes/clanes.txt` · `zonas/dtr.txt` · `tp/homes.txt` · `tp/spawn.txt` · `tp/fhomes.txt` · `rangos.txt`.
 - Cada archivo de datos tiene una copia `.bak` idéntica. Si el principal aparece vacío, se usa la copia.
 - Si un archivo no se puede leer (por ejemplo, el mundo aún no abrió), el plugin **no lo da por cargado y nunca guarda encima**: lo reintenta. Antes de la 1.6.0 eso podía borrar los saldos.
-- Si una escritura falla, se reintenta cada 10 segundos.
+- Las escrituras van a una cola: se escribe un archivo por tick, para no frenar el servidor. Si una falla, se reintenta.
 - Se guarda todo al apagar el servidor y cada vez que el juego guarda el mundo.
 - Copias rotativas cada 15 minutos en `respaldos/1` a `respaldos/4` (la última hora). Para recuperar algo, copia el archivo de ahí a su carpeta con el servidor apagado.
 - Los avisos de ventas para jugadores desconectados ya no se pierden al reiniciar.
 
 ## Instalación
 
-Pon `infoservidor-1.8.1.hmod` (de Releases) en la carpeta `horizon-mods` del **servidor**. Quita la versión anterior. Hecho para Horizon Nightly 2026-12-20 (SDK `c666da0`).
+Pon `infoservidor-1.8.2.hmod` (de Releases) en la carpeta `horizon-mods` del **servidor**. Quita la versión anterior. Hecho para Horizon Nightly 2026-12-20 (SDK `c666da0`).
 
 ## Créditos
 
